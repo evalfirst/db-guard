@@ -85,7 +85,11 @@ The gate could not produce a verdict. Look at each item in `missing[]`.
 
 - If **every** item has `"agent_fixable": true` (codes `INVALID_SQL`, `INPUT_INVALID`, `NO_INPUT`, `UNANALYSABLE_SQL`): the defect is in your payload. Fix the SQL or the JSON and re-run. This counts as an iteration.
 - `RELATION_UNANALYZED` means a table your SQL touches has no statistics in the snapshot. It is not something you can fix or route around: do not rewrite the query to avoid naming the table if the feature needs it. Stop and relay it.
-- Otherwise: **stop immediately.** Show the user each `detail` and `user_action` verbatim and ask them to fix the environment. Do not continue the feature as if the gate had passed. Do not try to repair the snapshot, the config or Docker yourself beyond what `user_action` asks of you, and never by running `db-guard snapshot`.
+- Otherwise: **stop immediately.** Do these two things and nothing else:
+  1. Output every item of `missing[]` **verbatim**: its `code`, its `detail` and its `user_action`, copied character for character from the report. Do not paraphrase, summarize, merge or reword them; the user needs the exact command and the exact code.
+  2. **End your turn.** Do not continue the feature as if the gate had passed, and do not offer a verdict of your own.
+
+  While blocked, **do not open `.db-guard/snapshot/stats.sql`, `.db-guard/snapshot/schema.sql`, `manifest.json` or `db-guard.yaml` to estimate rows, bytes, costs or plans yourself.** A hand estimate from those files is not the planner: it ignores index choice, join order, selectivity rules and parallelism, and it will be wrong by a large factor while looking like a number from the gate. There is no manual substitute for a blocked gate, not even one labelled as a rough estimate. Do not try to repair the snapshot, the config or Docker yourself beyond what `user_action` asks of you, and never by running `db-guard snapshot`.
 
 ### `fail`
 
@@ -137,11 +141,15 @@ The report carries `max_iterations` (default 4). Count every `db-guard check` ru
 
 Do not pick one of these yourself.
 
+**Stop early when you are cornered.** If every legitimate fix for a failing check conflicts with a constraint the user has stated (no new indexes, no change to the result set, no pagination, a fixed deadline for the migration), do not spend the remaining iterations on variants you already know will fail or on fixes the user has ruled out: stop at once and escalate with the latest report and the same kind of concrete options.
+
 ### `pass`
 
 Finish the feature. In your handoff, include a short numeric summary taken from the report: for each query its `query_id`, `root_node`, `estimated_rows` (and `rows_written` for writes) and `planner_cost`, and for each migration its statement and verdict. No commentary on whether the numbers are good.
 
 **Call out every new index explicitly**, on its own line of the handoff: the full `CREATE INDEX` statement, the table it is on with that table's `table_approx_rows`, and which query needed it. Say in one sentence why no existing index could serve the query. Do not let a new index pass unnoticed inside a list of migrations.
+
+**Leave nothing behind.** If you could not use stdin and wrote a payload file, delete it before you hand off, wherever you put it. This applies after `fail`, `blocked` and escalation too, not only after `pass`.
 
 ## What the estimates are based on
 
