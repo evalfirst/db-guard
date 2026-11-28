@@ -400,6 +400,29 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE {_USER_NS} AND c.relkind IN ('v', 'm')"""
 
 
+_Q_FINGERPRINT = """
+SELECT c.oid::bigint,
+       md5(c::text),
+       (SELECT md5(string_agg(a::text, '|' ORDER BY a.attnum))
+          FROM pg_attribute a WHERE a.attrelid = c.oid),
+       (SELECT md5(string_agg(d::text, '|' ORDER BY d::text))
+          FROM pg_depend d WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid)
+FROM pg_class c
+WHERE c.oid = ANY(%s)"""
+
+
+def fingerprints(conn: psycopg.Connection, oids: list[int]) -> dict[int, tuple]:
+    """A digest per relation of its pg_class row, its columns, and everything that
+    depends on it (indexes, constraints including foreign keys that reference it, views,
+    policies, triggers, defaults).  A dropped relation is simply absent.
+
+    Any difference across a statement means the statement touched the relation.
+    """
+    if not oids:
+        return {}
+    return {row[0]: tuple(row[1:]) for row in conn.execute(_Q_FINGERPRINT, (oids,))}
+
+
 def load_state(conn: psycopg.Connection) -> State:
     st = State()
     for oid, schema, name, kind, node, tuples, pages in conn.execute(_Q_RELS):

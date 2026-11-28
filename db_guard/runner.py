@@ -134,6 +134,14 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
                 )
             )
 
+        # Relations the source never analyzed carry no statistics, so nothing that
+        # touches one can be judged.  oid -> qualified name.
+        unanalyzed = {
+            r.oid: r.qualified for ref in snap.manifest.unanalyzed_relations for r in initial.find(ref, "rmp")
+        }
+        touched: dict[str, list[str]] = {}
+        prints = engine.fingerprints(conn, list(unanalyzed))
+
         state = initial
         for i, st in enumerate(migrations):
             entry = {"migration_index": i, "ddl_statement": st.sql.strip()}
@@ -148,6 +156,12 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
                 invalid.append(_invalid_sql(f"migration #{i + 1}", _pg_message(e), st.sql))
                 break
             after = engine.load_state(conn)
+            if unanalyzed:
+                prints_after = engine.fingerprints(conn, list(unanalyzed))
+                for oid, name in unanalyzed.items():
+                    if prints.get(oid) != prints_after.get(oid):
+                        touched.setdefault(name, []).append(f"migration #{i + 1}")
+                prints = prints_after
             result = checks.ddl_checks(state, after, st, cfg, protected)
             result.append({"name": "planner_guc_override", "pass": True})
             entry.update(verdict=_verdict(result), checks=result)
@@ -178,6 +192,15 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
                     plan = json.loads(plan)
                 root = plan[0]["Plan"]
 
+                if unanalyzed:
+                    # every plan node that names a relation: scans and write targets alike
+                    for node, _ in checks._walk(root):
+                        rel = state.by_name(node.get("Schema"), node["Relation Name"]) if node.get("Relation Name") else None
+                        if rel is not None and rel.oid in unanalyzed:
+                            label = f"query '{q.id}'"
+                            if label not in touched.setdefault(unanalyzed[rel.oid], []):
+                                touched[unanalyzed[rel.oid]].append(label)
+
                 shape = checks.query_shape(st.sql)
                 if not shape.parsed and any(n["Node Type"] == "Limit" for n, _ in checks._walk(root)):
                     invalid.append(
@@ -207,6 +230,19 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
                 "should review the submitted statements: none may commit or act outside the transaction.",
             )
         )
+    if touched:
+        regen = f'db-guard snapshot --dsn "$READONLY_METADATA_DSN" --out {snap.directory.as_posix()}'
+        blockers = [
+            Missing(
+                "RELATION_UNANALYZED",
+                f"{', '.join(labels)} touch{'es' if len(labels) == 1 else ''} {name}, which has no statistics "
+                "in the snapshot because it was never analyzed on the source. Its size is unknown, so no "
+                "plan involving it can be judged.",
+                f"Run `ANALYZE {name};` on the source database, then regenerate the snapshot: {regen}",
+            )
+            for name, labels in sorted(touched.items())
+        ]
+        raise Blocked(blockers + invalid)
     if invalid:
         raise Blocked(invalid)
 

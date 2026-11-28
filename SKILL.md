@@ -84,6 +84,7 @@ Exit code 0 is `pass`, 1 is `fail`, 2 is `blocked`. The JSON on stdout is the re
 The gate could not produce a verdict. Look at each item in `missing[]`.
 
 - If **every** item has `"agent_fixable": true` (codes `INVALID_SQL`, `INPUT_INVALID`, `NO_INPUT`, `UNANALYSABLE_SQL`): the defect is in your payload. Fix the SQL or the JSON and re-run. This counts as an iteration.
+- `RELATION_UNANALYZED` means a table your SQL touches has no statistics in the snapshot. It is not something you can fix or route around: do not rewrite the query to avoid naming the table if the feature needs it. Stop and relay it.
 - Otherwise: **stop immediately.** Show the user each `detail` and `user_action` verbatim and ask them to fix the environment. Do not continue the feature as if the gate had passed. Do not try to repair the snapshot, the config or Docker yourself beyond what `user_action` asks of you, and never by running `db-guard snapshot`.
 
 ### `fail`

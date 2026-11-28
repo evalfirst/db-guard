@@ -136,7 +136,7 @@ db-guard verify-snapshot          # hashes, PII gate, age; exit 0 or 2. Use it i
 
 - **Privileges.** The role needs `SELECT` privilege on the exported tables, or membership in `pg_read_all_data`. PostgreSQL requires this: `pg_dump --schema-only` takes `ACCESS SHARE` locks, and `pg_stats` hides columns the role cannot read. `db-guard` still never reads a row (see [the zero-data model](#the-zero-data-model)). Because the role *can* read data, only a human or CI should hold this DSN.
 - **Locking.** `pg_dump` locks every table in `ACCESS SHARE` mode. Behind an exclusive lock (a running migration, say) it would wait, and other sessions would queue behind it. `snapshot` passes `--lock-wait-timeout=5000` to `pg_dump`, sets the same `lock_timeout` on its own session, and returns `SOURCE_LOCK_TIMEOUT` instead of waiting. Change it with `--lock-wait-timeout-ms`.
-- **Statistics must exist.** A table that was never analyzed has an unknown size, not zero rows, so it gets no statistics in the snapshot and is listed under `unanalyzed_relations` in `manifest.json` and in the command's output. The engine then prices it with PostgreSQL's default guess, which makes it look small. Run `ANALYZE` on the source for any table listed there.
+- **Statistics must exist.** A table that was never analyzed has an unknown size, not zero rows, so it gets no statistics in the snapshot and is listed under `unanalyzed_relations` in `manifest.json` and in the command's output. Because nothing that involves such a table can be judged, `check` returns `blocked` with `RELATION_UNANALYZED` for any query or migration that touches one, naming the table and the `ANALYZE` to run. Work that does not touch it is unaffected, and so are tables a migration itself creates.
 - **DSN options are kept.** An `options` parameter already in the DSN (Neon's `options=endpoint=...`, for example) is preserved; `db-guard` appends its read-only and lock-timeout settings after it.
 - **Source versions.** PostgreSQL 14 to 18. `pg_dump` must be at least as new as the server; if the local one is older, `db-guard` uses the `pg_dump` in its own PostgreSQL 18 image.
 
@@ -340,6 +340,7 @@ A gate that sometimes guesses is not a gate. If anything needed for an exact pla
 | `SNAPSHOT_STALE` | Older than `snapshot.max_age_days` |
 | `SNAPSHOT_POISONED` | Failed the PII gate |
 | `SNAPSHOT_LOAD_FAILED` | PostgreSQL 18 could not load the schema or statistics |
+| `RELATION_UNANALYZED` | A query or migration touches a table that was never analyzed on the source, so the snapshot has no statistics for it. Run `ANALYZE` there and re-snapshot |
 | `POSTGRES_RUNTIME_UNAVAILABLE` | Docker is not installed or the daemon is not running |
 | `ENGINE_STATE_CHANGED` | The engine's catalog differed after the rollback; the container was discarded |
 | `ENGINE_*` | Engine image build, start, hook or connection problem |

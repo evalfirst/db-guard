@@ -265,10 +265,6 @@ def test_never_analyzed_table_gets_no_statistics(exported, source):
     # no relation line anywhere claims a table has zero or negative rows it was never counted for
     assert all(r.reltuples >= 0 for r in snap.stats.relations)
 
-    # In the engine the table exists with reltuples = -1, exactly as on the source:
-    # unknown size, which PostgreSQL prices with its default guess, not as an empty table.
-    report, _ = run_check(config_path, json.dumps({"queries": [{"id": "q", "sql": "SELECT id, note FROM never_analyzed"}]}))
-    assert report["results"][0]["plan_summary"]["estimated_rows"] > 100, report
 
 
 def test_dsn_options_survive_on_the_live_connection(source, tmp_path, monkeypatch):
@@ -292,3 +288,108 @@ def test_dsn_options_survive_on_the_live_connection(source, tmp_path, monkeypatc
     assert seen["options"] == "-c statement_timeout=54321 -c default_transaction_read_only=on -c lock_timeout=4321"
     # the DSN's own option and both of db-guard's are in force on the server
     assert seen["settings"] == ("54321ms", "on", "4321ms")
+
+
+# ---- RELATION_UNANALYZED: fail closed on a relation of unknown size ----------------------
+
+
+def _blocked_unanalyzed(report, code):
+    assert report["verdict"] == "blocked" and code == 2, report
+    assert report["reason"] == "missing_prerequisites"
+    items = [m for m in report["missing"] if m["code"] == "RELATION_UNANALYZED"]
+    assert len(items) == 1, report
+    item = items[0]
+    assert item["agent_fixable"] is False
+    assert "public.never_analyzed" in item["detail"]
+    assert "ANALYZE public.never_analyzed;" in item["user_action"]
+    assert "db-guard snapshot --dsn" in item["user_action"]
+    return item
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, note FROM never_analyzed WHERE id = $1",
+        "SELECT c.id FROM customers c JOIN never_analyzed n ON n.id = c.id WHERE c.id = $1",
+        "INSERT INTO never_analyzed (id, note) VALUES ($1, $2)",
+        "UPDATE never_analyzed SET note = $1 WHERE id = $2",
+        "DELETE FROM never_analyzed WHERE id = $1",
+        "SELECT id FROM customers WHERE id = $1 AND EXISTS (SELECT 1 FROM never_analyzed n WHERE n.id = customers.id)",
+        "WITH n AS (SELECT id FROM never_analyzed WHERE id = $1) SELECT id FROM n",
+    ],
+)
+def test_query_touching_an_unanalyzed_relation_is_blocked(exported, sql):
+    config_path, _ = exported
+    report, code = run_check(config_path, json.dumps({"queries": [{"id": "touches_it", "sql": sql}]}))
+    item = _blocked_unanalyzed(report, code)
+    assert "query 'touches_it'" in item["detail"]
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE INDEX CONCURRENTLY never_analyzed_note_idx ON never_analyzed (note)",
+        "ALTER TABLE never_analyzed ADD COLUMN flag boolean",
+        "ALTER TABLE never_analyzed ALTER COLUMN note SET NOT NULL",
+        "ALTER TABLE never_analyzed RENAME TO never_analyzed_old",
+        "DROP TABLE never_analyzed",
+        "CREATE VIEW never_analyzed_v AS SELECT id FROM never_analyzed",
+        "CREATE TABLE refs (id bigint PRIMARY KEY, n_id bigint REFERENCES never_analyzed (id))",
+        "ALTER TABLE never_analyzed ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON never_analyzed USING (true)",
+        "ALTER TABLE never_analyzed SET (fillfactor = 70)",
+        "TRUNCATE never_analyzed",
+        "CREATE TRIGGER t BEFORE INSERT ON never_analyzed FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+        "ALTER TABLE never_analyzed ALTER COLUMN note SET DEFAULT 'x'",
+    ],
+)
+def test_migration_touching_an_unanalyzed_relation_is_blocked(exported, ddl):
+    config_path, _ = exported
+    report, code = run_check(config_path, json.dumps({"migrations": [ddl]}))
+    item = _blocked_unanalyzed(report, code)
+    assert "migration #1" in item["detail"]
+
+
+def test_work_that_does_not_touch_the_unanalyzed_relation_is_unaffected(exported):
+    config_path, manifest = exported
+    assert manifest["unanalyzed_relations"] == ["public.never_analyzed"]
+    payload = {
+        "migrations": [
+            # a table created by the migration itself has no statistics either, and that is fine
+            "CREATE TABLE audit_notes (id bigint PRIMARY KEY, customer_id bigint NOT NULL, note text)",
+            "CREATE INDEX audit_notes_customer_idx ON audit_notes (customer_id)",
+            "ALTER TABLE tiny ADD COLUMN sort_order int",
+        ],
+        "queries": [
+            {"id": "by_id", "sql": "SELECT id, email FROM customers WHERE id = $1"},
+            {"id": "new_table", "sql": "SELECT note FROM audit_notes WHERE customer_id = $1"},
+            {"id": "write_new_table", "sql": "INSERT INTO audit_notes (id, customer_id, note) VALUES ($1,$2,$3)"},
+            {"id": "small_table", "sql": "SELECT code, label FROM tiny ORDER BY code"},
+        ],
+    }
+    report, code = run_check(config_path, json.dumps(payload))
+    assert report["verdict"] == "pass" and code == 0, report
+    assert [m["verdict"] for m in report["migrations"]] == ["pass", "pass", "pass"]
+    assert {r["query_id"]: r["verdict"] for r in report["results"]} == {
+        "by_id": "pass", "new_table": "pass", "write_new_table": "pass", "small_table": "pass",
+    }  # fmt: skip
+
+
+def test_every_statement_that_touches_it_is_named_once(exported):
+    config_path, _ = exported
+    payload = {
+        "migrations": [
+            "ALTER TABLE tiny ADD COLUMN sort_order int",
+            "CREATE INDEX CONCURRENTLY never_analyzed_note_idx ON never_analyzed (note)",
+        ],
+        "queries": [
+            {"id": "fine", "sql": "SELECT id FROM customers WHERE id = $1"},
+            {"id": "reads_it", "sql": "SELECT note FROM never_analyzed WHERE note = $1"},
+            {"id": "bad_sql", "sql": "SELECT nope FROM customers"},
+        ],
+    }
+    report, code = run_check(config_path, json.dumps(payload))
+    item = _blocked_unanalyzed(report, code)
+    assert "migration #2, query 'reads_it' touch public.never_analyzed" in item["detail"]
+    # other problems in the same payload are still reported alongside
+    assert [m["code"] for m in report["missing"]] == ["RELATION_UNANALYZED", "INVALID_SQL"]
