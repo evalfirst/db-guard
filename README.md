@@ -1,8 +1,14 @@
-# db-guard
+<p align="center">
+  <img src="assets/logo.svg" alt="db-guard logo" width="128" height="128">
+</p>
 
-[![CI](https://github.com/evalfirst/db-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/evalfirst/db-guard/actions/workflows/ci.yml)
+<h1 align="center">db-guard</h1>
 
-**A numerical gate for new SQL and migrations, built for coding agents.**
+<p align="center">
+  <a href="https://github.com/evalfirst/db-guard/actions/workflows/ci.yml"><img src="https://github.com/evalfirst/db-guard/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+</p>
+
+<p align="center"><strong>A numerical gate for new SQL and migrations, built for coding agents.</strong></p>
 
 Coding agents write queries that pass on a ten-row fixture and then sequential-scan a 4 GB table in production. `db-guard` catches that before the change lands. It plans the agent's new queries and migrations on a local PostgreSQL 18 that holds your real schema and table statistics and **zero rows**, and answers with `pass`, `fail` or `blocked` plus the planner's numbers.
 
