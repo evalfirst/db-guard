@@ -71,16 +71,26 @@ Nothing in `stats.sql` contains that rule. It lives in the planner, along with i
 
 ## Benchmark
 
-A differential benchmark against the PostgresPro Airlines demo database (`demo-20250901-3m`, 1.37 GB): each statement was planned on the live database and by `db-guard` from a snapshot of it, and the two plans were compared.
+A differential benchmark against the PostgresPro Airlines demo database (`demo-20250901-3m`, 1.37 GB, four tables between 1.3M and 3.9M rows). Twenty statements and one migration, fixed before the first run, were each planned twice: by the live, populated PostgreSQL 18, and by `db-guard` 0.2.0 from a snapshot of it. The same checks and ceilings were applied to both plans.
 
 | | Result |
 |---|---|
-| Snapshot | 28 KB, taken in 1.9 s |
-| Verdicts matching the live database | 19 of 20 |
-| Queries with `$1` parameters | 10 of 10 within 0.1 % on cost, rows and plan shape |
-| Index created by a migration (synthesised statistics) | pages within -0.6 %; B-tree height and cost exact |
+| Snapshot | 28 KB of schema and statistics (plus a 3 KB manifest), taken in about 2 s |
+| `db-guard check` | 1.0 s for 19 queries on a warm engine |
+| Verdicts matching the live database | **20 of 20**, no false passes and no false failures |
+| The 10 queries with `$1` parameters | rows, plan shape and failing checks identical on all 10; cost identical to the cent on 9 and 0.12 % apart on the tenth |
+| Index created by a migration (synthesised statistics) | 3,526 pages against 3,548 real (-0.6 %); B-tree height and the cost of the query using it identical |
+| Unqualified names and views | 5 statements relying on the captured `search_path`, three of them through views, match the live plan's rows and cost exactly |
 
-**Where it stops being exact.** A query that hardcodes a literal on a skewed column (`WHERE status = 'Cancelled'`) is priced on the live database from that value's real frequency. The snapshot does not carry value frequencies or histograms, by design, so `db-guard` prices the literal as an average value. That is the boundary this tool accepts in exchange for exporting no data; queries that pass their values as parameters are not affected, because the live planner does not see those values either.
+With 0.1.1 the same suite scored 19 of 20. The miss was a hardcoded closed range, `flight_id BETWEEN 1 AND 15000`, which the snapshot priced at one row and passed while the live database read 82 % of the table. Since 0.2.0 hardcoded bounds are [planned as parameters](#the-zero-data-model), and that query fails.
+
+**Where it is not exact.** Every remaining difference is in a query that hardcodes a literal. The live planner prices a literal from that value's real frequency or from a histogram; the snapshot carries neither, by design.
+
+- **Skewed equality.** `WHERE status = 'Boarding'` is 4 rows on the live database (0.02 % of flights). `db-guard` prices any status as an average one: 3,108 rows. Across the five queries built to stress this, the median ratio between the two row estimates was 163.
+- **Wide hardcoded ranges.** The range above really covers 3.2M rows. `db-guard` prices every closed range at PostgreSQL's default of 0.5 %, here 19,705 rows. It now fails, on the cost ceiling, but for a smaller reason than the live plan does (which also fails the row, byte, sequential-scan and unbounded-read checks). On a smaller table or with a higher cost ceiling it could still pass.
+- **Details below the verdict.** The exact set of failing checks matched on 16 of 20 and the plan shape on 17 of 20; all the differences are in those literal queries.
+
+Queries that pass their values as parameters are not affected by any of this, because the live planner does not see those values either. Twenty queries are a small sample and half were chosen to be adversarial, so read this as a description of where the tool is exact and where it is not, rather than as an accuracy rate.
 
 ## Quick start
 
@@ -342,7 +352,7 @@ Schema DDL is structural but can itself be informative (enum labels, `CHECK` con
 
 - **Parameterized queries lose nothing.** For `WHERE country = $1` PostgreSQL's `GENERIC_PLAN` cannot use value frequencies or histograms on the live database either, because it does not know the value. It uses the column's distinct count and its fixed defaults, all of which the snapshot carries. On these queries the scrubbed snapshot reproduces the live generic plan (see [Benchmark](#benchmark)).
 - **Hardcoded literals on skewed columns lose precision, by design.** `WHERE status = 'Cancelled'` is priced on the live database from that value's real frequency. Frequencies and histograms are exactly the statistics that can leak data, so the snapshot never holds them, and the literal is priced as an average value: rows divided by distinct values.
-- **Hardcoded range bounds are priced as parameters.** Without a histogram PostgreSQL prices `col >= <constant>` at one half, so `col BETWEEN c1 AND c2` would come out as 0.5 + 0.5 - 1 = 0, one row, however wide the range. To prevent that collapse, `db-guard` plans literal bounds of `BETWEEN`, `<`, `<=`, `>` and `>=` in `WHERE` and `HAVING` as if they were parameters, so a hardcoded range gets the same estimate as the same range written with `$1` and `$2`. The report marks such a query with `range_literals_parameterized`.
+- **Hardcoded range bounds are priced as parameters.** Without a histogram PostgreSQL prices `col >= <constant>` at one half, so `col BETWEEN c1 AND c2` would come out as 0.5 + 0.5 - 1 = 0, one row, however wide the range. To prevent that collapse, `db-guard` plans literal bounds of `BETWEEN`, `<`, `<=`, `>` and `>=` in `WHERE` and `HAVING` as if they were parameters, so a hardcoded range gets the same estimate as the same range written with `$1` and `$2`. The report marks such a query with `range_literals_parameterized`. That estimate is the planner's default for an unknown range (0.5 % of the table for a closed one), which can be far below a range that is in fact wide.
 
 ### Why a custom PostgreSQL image
 
