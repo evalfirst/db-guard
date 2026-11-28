@@ -12,6 +12,10 @@ dependencies = [
     "pyyaml>=6",
 ]
 
+[project.urls]
+Homepage = "https://evalfirst.ai"
+Repository = "https://github.com/evalfirst/db-guard"
+
 [project.scripts]
 db-guard = "db_guard.cli:main"
 
