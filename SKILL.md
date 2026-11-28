@@ -118,6 +118,8 @@ The gate plans with `GENERIC_PLAN`, so PostgreSQL does not know parameter values
 - a **closed** range `created_at >= $1 AND created_at < $2` is estimated as **0.5 % of the table**;
 - equality `col = $1` is estimated as table rows divided by the column's distinct count.
 
+Writing the bounds as literals changes nothing: `created_at >= '2020-01-01'` and `id BETWEEN 1 AND 1500000` are priced by these same rules, exactly as if the bounds were `$1` and `$2`, and the report marks the query with `range_literals_parameterized`. You cannot make a range look narrower, or wider, by hardcoding its bounds.
+
 So a "recent rows" query on a large table passes only when it is bounded in one of two ways:
 
 ```sql
@@ -153,4 +155,4 @@ Finish the feature. In your handoff, include a short numeric summary taken from 
 
 ## What the estimates are based on
 
-The engine holds the real schema and real table and index sizes, but only four per-column statistics: null fraction, average width, distinct count and correlation. Value lists and histograms are deliberately absent so no customer data leaves the database. Estimates are therefore uniform-distribution estimates: a filter on a heavily skewed value is priced as an average value. Treat the numbers as the gate's facts, not as a prediction for one specific customer.
+The engine holds the real schema and real table and index sizes, but only four per-column statistics: null fraction, average width, distinct count and correlation. Value lists and histograms are deliberately absent so no customer data leaves the database. Estimates are therefore uniform-distribution estimates: a filter on a heavily skewed value is priced as an average value. For queries that pass their values as parameters this is exactly what PostgreSQL's own generic plan uses on the live database, so nothing is lost. A hardcoded literal on a skewed column (`status = 'Cancelled'`) is priced as an average value rather than by its real frequency. Treat the numbers as the gate's facts, not as a prediction for one specific customer.

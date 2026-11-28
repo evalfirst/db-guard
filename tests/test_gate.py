@@ -748,3 +748,169 @@ def test_plain_aggregate_without_group_by_is_still_a_cagg_bypass(check):
     ):
         report, _ = check({"queries": [q(sql)]})
         assert "cagg_bypass" in failed_checks(report), sql
+
+
+# ---- hardcoded range bounds are planned as parameters --------------------------------
+# The snapshot has no histograms, so PostgreSQL would price `col BETWEEN c1 AND c2` at
+# 0.5 + 0.5 - 1 = 0, i.e. one row, however wide the range is.
+
+
+def _result(check, sql, **extra):
+    report, _ = check({"queries": [q(sql, **extra)]})
+    assert report["verdict"] != "blocked", report
+    return report["results"][0]
+
+
+@pytest.mark.parametrize(
+    "literal,parameterized,rows",
+    [
+        (
+            "SELECT id FROM events WHERE id BETWEEN 1 AND 1500000",
+            "SELECT id FROM events WHERE id BETWEEN $1 AND $2",
+            10_500,
+        ),
+        (
+            "SELECT id FROM events WHERE created_at >= '2020-01-01' AND created_at <= '2026-01-01'",
+            "SELECT id FROM events WHERE created_at >= $1 AND created_at <= $2",
+            10_500,
+        ),
+        (
+            "SELECT id FROM events WHERE created_at >= '2020-01-01'",
+            "SELECT id FROM events WHERE created_at >= $1",
+            700_000,
+        ),
+        (
+            "SELECT id FROM events WHERE created_at >= DATE '2020-01-01' AND created_at < '2021-01-01'::timestamptz",
+            "SELECT id FROM events WHERE created_at >= $1::date AND created_at < $2::timestamptz",
+            10_500,
+        ),
+        (
+            "SELECT id, kind FROM events WHERE org_slug = $1 AND created_at >= '2020-01-01' "
+            "AND created_at < '2021-01-01' ORDER BY created_at DESC LIMIT 10",
+            "SELECT id, kind FROM events WHERE org_slug = $1 AND created_at >= $2 "
+            "AND created_at < $3 ORDER BY created_at DESC LIMIT 10",
+            None,
+        ),
+        (
+            "SELECT id FROM events WHERE 100 <= id AND id < 2000000 AND kind = 'signup'",
+            "SELECT id FROM events WHERE $1 <= id AND id < $2 AND kind = 'signup'",
+            None,
+        ),
+    ],
+    ids=["between", "timestamp_closed", "timestamp_open", "typed_literals", "after_existing_params", "literal_on_the_left"],
+)
+def test_hardcoded_range_is_priced_like_the_same_range_with_parameters(check, literal, parameterized, rows):
+    lit, par = _result(check, literal), _result(check, parameterized)
+    if rows is not None:
+        assert lit["plan_summary"]["estimated_rows"] == rows, lit["plan_summary"]
+        assert rows > 1, "the range must not collapse to one row"
+    # identical plan, rows, width and cost
+    assert lit["plan_summary"] == par["plan_summary"]
+    assert lit["verdict"] == par["verdict"]
+    assert [(c["name"], c["pass"]) for c in lit["checks"]] == [(c["name"], c["pass"]) for c in par["checks"]]
+    assert lit["range_literals_parameterized"] >= 1
+    assert "range_literals_parameterized" not in par and "warnings" not in lit
+
+
+def test_between_literals_report_the_real_numbers(check):
+    r = _result(check, "SELECT id FROM events WHERE id BETWEEN 1 AND 1500000")
+    assert r["plan_summary"] == {
+        "root_node": "Index Only Scan",
+        "estimated_rows": 10_500,
+        "plan_width_bytes": 8,
+        "estimated_bytes": 84_000,
+        "planner_cost": 365.43,
+    }
+    assert r["range_literals_parameterized"] == 2
+
+
+def test_wide_hardcoded_range_can_no_longer_slip_under_the_ceilings(check):
+    # one row at cost 8.45 before the fix; it reads a third of a 4.4 GB table
+    r = _result(check, "SELECT * FROM events WHERE created_at >= '2000-01-01' AND created_at <= '2100-01-01' AND id >= 0")
+    assert r["plan_summary"]["estimated_rows"] > 1
+    r = _result(check, "SELECT * FROM events WHERE created_at >= '2000-01-01'")
+    assert r["verdict"] == "fail"
+    assert r["plan_summary"]["estimated_rows"] == 700_000
+    failed = {c["name"] for c in r["checks"] if not c["pass"]}
+    assert {"estimated_rows_ceiling", "estimated_payload_bytes", "planner_cost_ceiling"} <= failed
+
+
+def test_hardcoded_range_in_a_write_counts_the_rows_written(check):
+    r = _result(check, "DELETE FROM events WHERE created_at >= '2020-01-01' AND created_at < '2020-02-01'")
+    assert r["plan_summary"]["rows_written"] == 10_500 and r["range_literals_parameterized"] == 2
+    r = _result(check, "UPDATE events SET kind = 'x' WHERE id BETWEEN 1 AND 2000000")
+    assert r["plan_summary"]["rows_written"] == 10_500
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, kind FROM events WHERE org_slug = 'acme' AND kind = 'signup' ORDER BY created_at DESC LIMIT 10",
+        "SELECT 1, 'x', id FROM events WHERE id = 42",
+        "SELECT id FROM events WHERE id IN (1, 2, 3)",
+        "SELECT kind FROM kinds WHERE kind <> 'internal' ORDER BY kind LIMIT 5 OFFSET 10",
+        "SELECT id FROM events WHERE org_slug = $1 AND created_at >= now() - interval '7 days' ORDER BY created_at DESC LIMIT 10",
+        "SELECT e.id FROM events e JOIN kinds k ON k.kind = e.kind AND k.label > 'm' WHERE e.org_slug = $1",
+    ],
+    ids=["equality", "select_list_and_pk", "in_list", "not_equal_limit_offset", "expression_bound", "join_condition"],
+)
+def test_other_literals_are_planned_exactly_as_written(check, sql):
+    r = _result(check, sql)
+    assert "range_literals_parameterized" not in r and "warnings" not in r
+
+
+def test_equality_literal_keeps_its_own_estimate(check):
+    # equality is not a range: 2.1M rows / 5000 distinct slugs, with or without a parameter
+    lit = _result(check, "SELECT id FROM events WHERE org_slug = 'acme'")
+    par = _result(check, "SELECT id FROM events WHERE org_slug = $1")
+    assert lit["plan_summary"] == par["plan_summary"] and lit["plan_summary"]["estimated_rows"] == 420
+
+
+def test_partial_index_predicate_literal_is_left_in_place(check):
+    """A partial index is matched through the literal itself, so that literal must stay."""
+    payload = {
+        "migrations": ["CREATE INDEX CONCURRENTLY events_recent_kind_idx ON events (kind) WHERE id > 2000000"],
+        "queries": [
+            q("SELECT id FROM events WHERE kind = $1 AND id > 2000000", id="matches_the_index"),
+            q("SELECT id FROM events WHERE kind = $1 AND id > 5", id="does_not_match"),
+        ],
+    }
+    report, _ = check(payload)
+    by = {r["query_id"]: r for r in report["results"]}
+
+    kept = by["matches_the_index"]
+    assert kept["warnings"] == ["range_literals_kept_for_partial_index"]
+    assert kept["partial_indexes"] == ["events_recent_kind_idx"]
+    assert "range_literals_parameterized" not in kept
+    assert kept["plan_summary"]["root_node"] in ("Bitmap Heap Scan", "Index Scan")
+
+    other = by["does_not_match"]
+    assert other["range_literals_parameterized"] == 1 and "warnings" not in other
+
+    # the index DDL itself was applied as written
+    assert report["migrations"][0]["verdict"] == "pass"
+
+
+def test_fallback_to_the_statement_as_written_when_the_generic_form_cannot_be_prepared(check, monkeypatch):
+    from db_guard import checks as checks_module
+
+    as_written = _result(check, "SELECT kind FROM kinds WHERE label >= 'a' AND label < 'm'")
+    assert as_written["range_literals_parameterized"] == 2
+
+    # simulate a rewrite PostgreSQL cannot type: the statement must still be judged, with a flag
+    monkeypatch.setattr(
+        checks_module,
+        "parameterize_range_literals",
+        lambda sql: ("SELECT kind FROM kinds WHERE label >= $1 + $2 AND label < $3", 2),
+    )
+    r = _result(check, "SELECT kind FROM kinds WHERE label >= 'a' AND label < 'm'")
+    assert r["warnings"] == ["range_literals_not_parameterized"]
+    assert "range_literals_parameterized" not in r
+    assert r["verdict"] == "pass" and r["plan_summary"]["root_node"] == "Seq Scan"
+
+
+def test_invalid_sql_is_still_judged_on_the_statement_as_written(check):
+    report, code = check({"queries": [q("SELECT id FROM events WHERE nope BETWEEN 1 AND 5")]})
+    assert report["verdict"] == "blocked" and code == 2
+    assert 'column "nope" does not exist' in report["missing"][0]["detail"]
+    assert "$1" not in report["missing"][0]["detail"]

@@ -96,6 +96,25 @@ def _analyse(label: str, sql: str, invalid: list[Missing]) -> checks.Statement |
     return st
 
 
+def _explain(conn: psycopg.Connection, sql: str) -> dict:
+    """Root plan node of EXPLAIN (GENERIC_PLAN) for one statement, in its own savepoint."""
+    with conn.transaction():
+        row = engine.execute_single(conn, "EXPLAIN (FORMAT JSON, GENERIC_PLAN, VERBOSE) " + sql).fetchone()
+    plan = row[0]
+    if isinstance(plan, str):
+        plan = json.loads(plan)
+    return plan[0]["Plan"]
+
+
+def _partial_indexes_used(root: dict, state: checks.State) -> set[str]:
+    partial = {
+        state.rels[oid].name for oid, (_, definition) in state.indexes.items() if " WHERE " in definition and oid in state.rels
+    }
+    if not partial:
+        return set()
+    return {n["Index Name"] for n, _ in checks._walk(root) if n.get("Index Name") in partial}
+
+
 def _verdict(check_list: list[dict]) -> str:
     return "pass" if all(c["pass"] for c in check_list) else "fail"
 
@@ -113,12 +132,26 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
     with eng.connect() as conn:
         # The source's planner settings, local to this transaction.  These come from the
         # human-made snapshot, not from the payload, so planner_guc_override does not apply.
-        for name, value in snap.manifest.planner_settings.items():
-            conn.execute("SELECT set_config(%s, %s, true)", (name, value))
-        applied = {
-            name: conn.execute("SELECT current_setting(%s)", (name,)).fetchone()[0]
-            for name in snap.manifest.planner_settings
-        }
+        applied = engine.apply_session_settings(conn, snap.manifest.planner_settings)
+
+        # Name resolution and application settings: the source's search_path from the
+        # snapshot, then whatever a human declared in db-guard.yaml (which wins).
+        session = {}
+        if snap.manifest.search_path:
+            session["search_path"] = snap.manifest.search_path
+        session.update(cfg.session_settings)
+        try:
+            session_applied = engine.apply_session_settings(conn, session)
+        except psycopg.Error as e:
+            conn.rollback()
+            raise Blocked(
+                Missing(
+                    "SESSION_SETTING_REJECTED",
+                    f"PostgreSQL refused a session setting from db-guard.yaml or the snapshot: {_pg_message(e)}",
+                    "Correct `session_settings` in db-guard.yaml. Only search_path and custom "
+                    "'namespace.name' settings are allowed.",
+                )
+            ) from e
 
         initial = engine.load_state(conn)
         protected, unknown = checks.resolve_protected(initial, cfg)
@@ -179,18 +212,31 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
                     entry.update(verdict="fail", plan_summary=None, checks=[checks.guc_failure(st)])
                     query_results.append(entry)
                     continue
+                # The statement exactly as written decides whether the SQL is valid.
                 try:
-                    with conn.transaction():
-                        row = engine.execute_single(
-                            conn, "EXPLAIN (FORMAT JSON, GENERIC_PLAN, VERBOSE) " + st.sql
-                        ).fetchone()
+                    root = _explain(conn, st.sql)
                 except psycopg.Error as e:
                     invalid.append(_invalid_sql(f"query '{q.id}'", _pg_message(e), st.sql))
                     continue
-                plan = row[0]
-                if isinstance(plan, str):
-                    plan = json.loads(plan)
-                root = plan[0]["Plan"]
+
+                # Hardcoded range bounds are planned as parameters; see
+                # checks.parameterize_range_literals for why.
+                planned_sql, replaced = checks.parameterize_range_literals(st.sql)
+                if replaced:
+                    try:
+                        generic_root = _explain(conn, planned_sql)
+                    except psycopg.Error:
+                        # e.g. the bound's type cannot be inferred once it is a parameter
+                        entry["warnings"] = ["range_literals_not_parameterized"]
+                    else:
+                        kept = _partial_indexes_used(root, state) - _partial_indexes_used(generic_root, state)
+                        if kept:
+                            # A partial index is matched through the literal itself.
+                            entry["warnings"] = ["range_literals_kept_for_partial_index"]
+                            entry["partial_indexes"] = sorted(kept)
+                        else:
+                            root = generic_root
+                            entry["range_literals_parameterized"] = replaced
 
                 if unanalyzed:
                     # every plan node that names a relation: scans and write targets alike
@@ -252,6 +298,7 @@ def evaluate(eng: engine.Engine, snap: Snapshot, cfg: Config, payload: Payload) 
         "snapshot_age_hours": round(snap.age_hours, 1),
         "max_iterations": cfg.agent.max_iterations,
         "planner_settings": applied,
+        "session_settings": session_applied,
         "migrations": migration_results,
         "results": query_results,
     }

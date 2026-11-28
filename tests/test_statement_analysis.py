@@ -141,3 +141,98 @@ def test_modified_measures_the_plan_feeding_modify_table():
            "Parent Relationship": "InitPlan", "Plans": [{"Node Type": "Seq Scan", "Plan Rows": 52500, "Plan Width": 6}]}  # fmt: skip
     root = {"Node Type": "Aggregate", "Plan Rows": 1, "Plan Width": 8, "Plans": [cte]}
     assert modified(root) == (52500, 315000)
+
+
+# ---- hardcoded range bounds --------------------------------------------------------------
+
+import re  # noqa: E402
+
+from db_guard.checks import parameterize_range_literals  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("SELECT id FROM t WHERE id BETWEEN 1 AND 1500000", "SELECT id FROM t WHERE id BETWEEN $1 AND $2"),
+        ("SELECT id FROM t WHERE a >= '2020-01-01' AND a <= '2026-01-01'", "SELECT id FROM t WHERE a >= $1 AND a <= $2"),
+        ("SELECT id FROM t WHERE a > 5", "SELECT id FROM t WHERE a > $1"),
+        ("SELECT id FROM t WHERE 5 < a OR a<=7", "SELECT id FROM t WHERE $1 < a OR a<=$2"),
+        ("SELECT id FROM t WHERE a < -5 AND b >= -1.5", "SELECT id FROM t WHERE a < $1 AND b >= $2"),
+        ("SELECT id FROM t WHERE (a) >= (10)", "SELECT id FROM t WHERE (a) >= ($1)"),
+        ("SELECT id FROM t WHERE NOT a > 3", "SELECT id FROM t WHERE NOT a > $1"),
+        # typed literals keep their type
+        ("SELECT id FROM t WHERE d >= DATE '2020-01-01'", "SELECT id FROM t WHERE d >= $1::DATE"),
+        ("SELECT id FROM t WHERE d < timestamp '2020-01-01 00:00'", "SELECT id FROM t WHERE d < $1::timestamp"),
+        ("SELECT id FROM t WHERE d <= '2026-01-01'::date", "SELECT id FROM t WHERE d <= $1::date"),
+        ("SELECT id FROM t WHERE n < CAST('3' AS int)", "SELECT id FROM t WHERE n < CAST($1 AS int)"),
+        # numbering continues after the parameters already there
+        (
+            "SELECT id FROM t WHERE o = $1 AND ts >= $2 AND n BETWEEN 1 AND 9",
+            "SELECT id FROM t WHERE o = $1 AND ts >= $2 AND n BETWEEN $3 AND $4",
+        ),
+        ("SELECT id FROM t WHERE x IN ($1,$2) AND n>=3", "SELECT id FROM t WHERE x IN ($1,$2) AND n>=$3"),
+        ("SELECT id FROM t WHERE o = $7 AND n > 1", "SELECT id FROM t WHERE o = $7 AND n > $8"),
+        # HAVING, subqueries, CTEs and DML
+        (
+            "SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 100",
+            "SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > $1",
+        ),
+        (
+            "SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE n > 5)",
+            "SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE n > $1)",
+        ),
+        ("WITH c AS (SELECT id FROM t WHERE n < 9) SELECT id FROM c", "WITH c AS (SELECT id FROM t WHERE n < $1) SELECT id FROM c"),
+        ("UPDATE t SET n = 5 WHERE n > 3", "UPDATE t SET n = 5 WHERE n > $1"),
+        ("DELETE FROM t WHERE ts < '2020-01-01'", "DELETE FROM t WHERE ts < $1"),
+    ],
+)
+def test_range_bounds_become_parameters(sql, expected):
+    out, n = parameterize_range_literals(sql)
+    assert out == expected
+    assert n == len(set(re.findall(r"\$\d+", expected))) - len(set(re.findall(r"\$\d+", sql)))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM t WHERE a = 5",
+        "SELECT id FROM t WHERE a <> 5 AND b != 'x' AND c IS NOT NULL",
+        "SELECT id FROM t WHERE a IN (1, 2, 3) AND b = ANY('{1,2}')",
+        "SELECT id FROM t WHERE a LIKE 'x%' AND b ILIKE '%y%'",
+        "SELECT 1, 'x', 5 > 3 FROM t",
+        "SELECT id FROM t ORDER BY id LIMIT 10 OFFSET 20",
+        "SELECT id FROM t JOIN u ON u.x > 5 AND u.id = t.id",
+        "SELECT id FROM t WHERE 1 < 2",
+        "SELECT id FROM t WHERE ts > now() - interval '7 days'",
+        "SELECT id FROM t WHERE ts < TIMESTAMP WITH TIME ZONE '2020-01-01 00:00+00'",
+        "SELECT id FROM t WHERE (a, b) > (1, 2)",
+        "SELECT id FROM t WHERE a > $1 AND b BETWEEN $2 AND $3",
+        "SELECT id FROM t WHERE a > b + 1",
+        "CREATE INDEX i ON t (a) WHERE a > 5",
+        "CREATE INDEX CONCURRENTLY i ON t (a) WHERE a BETWEEN 1 AND 9",
+        "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)",
+        "CREATE VIEW v AS SELECT id FROM t WHERE a > 5",
+        "SET statement_timeout = 5",
+        "this is not sql at all >= 5",
+    ],
+)
+def test_everything_else_is_left_byte_for_byte(sql):
+    assert parameterize_range_literals(sql) == (sql, 0)
+
+
+def test_replacement_preserves_the_rest_of_the_statement_exactly():
+    sql = (
+        "SELECT  id ,'a >= 5'  FROM t -- n > 5\n"
+        "WHERE /* x BETWEEN 1 AND 2 */ n>=5\tAND s = 'n > 9' AND m BETWEEN  1  AND\n 20"
+    )
+    out, n = parameterize_range_literals(sql)
+    assert n == 3
+    assert out == (
+        "SELECT  id ,'a >= 5'  FROM t -- n > 5\n"
+        "WHERE /* x BETWEEN 1 AND 2 */ n>=$1\tAND s = 'n > 9' AND m BETWEEN  $2  AND\n $3"
+    )
+
+
+def test_glued_parameters_do_not_shift_the_replacement():
+    out, n = parameterize_range_literals("SELECT id FROM t WHERE x IN ($1,$2,$3) AND n BETWEEN 10 AND 20")
+    assert (out, n) == ("SELECT id FROM t WHERE x IN ($1,$2,$3) AND n BETWEEN $4 AND $5", 2)
