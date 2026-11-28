@@ -37,9 +37,9 @@ Status: v0.1 · MIT licence · maintained by Kirill Semenov · part of [evalfirs
 
 ## Contents
 
-- [Install](#install)
+- [Why a real planner matters](#why-a-real-planner-matters)
 - [Quick start](#quick-start)
-- [Using it with a coding agent](#using-it-with-a-coding-agent)
+- [What the skill makes the agent do](#what-the-skill-makes-the-agent-do)
 - [Adopting it in your project](#adopting-it-in-your-project)
 - [Payload and report](#payload-and-report)
 - [Checks](#checks)
@@ -49,27 +49,58 @@ Status: v0.1 · MIT licence · maintained by Kirill Semenov · part of [evalfirs
 - [Limits of v0.1](#limits-of-v01)
 - [Development](#development)
 
-## Install
+## Why a real planner matters
 
-Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), and a running Docker daemon. `db-guard` is not on PyPI yet; install it from this repository.
+It is tempting to let the model read the statistics and reason about the plan itself. In a trial of this skill, with the gate unavailable, an agent did exactly that for an unindexed `ILIKE` over `events.payload` on the sample snapshot:
+
+```sql
+SELECT * FROM events WHERE payload::text ILIKE '%err%'
+```
+
+| | Estimated rows | Estimated bytes | Planner cost | Verdict |
+|---|---|---|---|---|
+| LLM reading `stats.sql` | about 10,000 | about 20 MB | not estimated | "might pass" |
+| `db-guard` (PostgreSQL 18 planner) | 84,000 | 164 MB | 561,822 | **fail**, 5 of 9 checks |
+
+The model's figure is 0.5 % of the 2.1M-row table, a flat guess for "some filter". PostgreSQL does not price it that way: its selectivity for a pattern depends on the pattern itself, and a three-character `%err%` is priced at 4 % of the table. The hand estimate was off by a factor of eight on rows and bytes and put the query under both ceilings; the planner put it over both, on top of the sequential scan, the cost ceiling and the unbounded read that the hand estimate did not consider at all.
+
+Nothing in `stats.sql` contains that rule. It lives in the planner, along with index choice, join order and parallelism. That is why `db-guard` runs the planner, why a `blocked` gate has no manual substitute, and why `SKILL.md` forbids the agent from opening the snapshot files to estimate anything itself.
+
+## Quick start
+
+Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), and a running Docker daemon.
+
+Using `db-guard` with Claude Code takes **two** things: the CLI, which does the work, and the skill, which tells the agent when and how to use it. One without the other does nothing.
+
+### 1. Install the CLI
 
 ```bash
-uv tool install git+https://github.com/evalfirst/db-guard
+uv tool install git+https://github.com/evalfirst/db-guard.git
 db-guard --help
 ```
 
-Or run it without installing:
+`db-guard` is not on PyPI yet, so it installs from this repository. To run it without installing: `uvx --from git+https://github.com/evalfirst/db-guard.git db-guard --help`.
+
+### 2. Give Claude Code the skill
+
+Put [`SKILL.md`](SKILL.md) at `.claude/skills/db-guard/SKILL.md` in your project:
 
 ```bash
-uvx --from git+https://github.com/evalfirst/db-guard db-guard --help
+mkdir -p .claude/skills/db-guard
+curl -fsSL https://raw.githubusercontent.com/evalfirst/db-guard/main/SKILL.md \
+  -o .claude/skills/db-guard/SKILL.md
 ```
 
-## Quick start
+Use `~/.claude/skills/db-guard/SKILL.md` instead to enable it for every project on your machine. Other skill runners that read a `SKILL.md` work the same way.
+
+Claude Code then picks the skill up on its own whenever a change adds or modifies SQL in a project that has a `db-guard.yaml`. A real project also needs that policy file and a snapshot; see [Adopting it in your project](#adopting-it-in-your-project).
+
+### 3. Try the gate on the sample snapshot
 
 The repository ships a synthetic snapshot (invented tables and numbers, including a 2.1M-row, 4.4 GB `events` table) so you can try the gate without a database.
 
 ```bash
-git clone https://github.com/evalfirst/db-guard && cd db-guard
+git clone https://github.com/evalfirst/db-guard.git && cd db-guard
 uv sync
 uv run python examples/make_sample_snapshot.py      # stamp the sample with today's date
 
@@ -91,26 +122,20 @@ uv run --project .. db-guard check --input - <<'EOF'
 EOF
 ```
 
-`fetch_org_events` passes (it uses the index the migration proposes: 100 rows, cost 405). `find_by_slug` fails. The first run builds the engine image, which takes a minute or two; later runs reuse the container and take about a second.
+The payload goes in on stdin (`--input -`), so no file is left behind. `fetch_org_events` passes (it uses the index the migration proposes: 100 rows, cost 405). `find_by_slug` fails. The first run builds the engine image, which takes a minute or two; later runs reuse the container and take about a second.
 
-Clean up with `uv run --project .. db-guard engine stop`.
+The sample snapshot goes stale after seven days like any other, which is why the script restamps it. Clean up with `uv run --project .. db-guard engine stop`.
 
-## Using it with a coding agent
+## What the skill makes the agent do
 
-[`SKILL.md`](SKILL.md) is the agent's contract. For Claude Code, put this repository where skills are loaded from:
-
-```bash
-git clone https://github.com/evalfirst/db-guard ~/.claude/skills/db-guard     # personal
-git clone https://github.com/evalfirst/db-guard .claude/skills/db-guard       # or per project
-```
-
-Other skill runners that read a `SKILL.md` work the same way. The skill tells the agent to:
+[`SKILL.md`](SKILL.md) is the agent's contract. It tells the agent to:
 
 1. Extract the exact SQL the feature will run, reads and writes, with PostgreSQL `$1` parameters.
-2. Run `db-guard check` with the payload on stdin.
-3. On `blocked`, stop and relay the fix to the user. On `fail`, revise using only the returned facts, preferring a rewrite that uses an existing index over a new index.
-4. Escalate to the user after `agent.max_iterations` runs (default 4) without a `pass`.
-5. On `pass`, report the numbers and call out any new index explicitly.
+2. Run `db-guard check --input -` with the payload on stdin.
+3. On `blocked`, relay each `code`, `detail` and `user_action` verbatim and stop. No hand estimate, no continuing as if the gate had passed.
+4. On `fail`, revise using only the returned facts, preferring a rewrite that uses an existing index over a new index.
+5. Escalate to the user after `agent.max_iterations` runs (default 4) without a `pass`, or sooner if every legitimate fix conflicts with a constraint the user has stated.
+6. On `pass`, report the numbers and call out any new index explicitly.
 
 It also forbids the agent from running `db-guard snapshot`, handling a DSN, editing `db-guard.yaml` or the snapshot, and setting planner parameters.
 
@@ -142,7 +167,7 @@ db-guard verify-snapshot          # hashes, PII gate, age; exit 0 or 2. Use it i
 
 **3. Distribute and refresh it.** `.db-guard/` is gitignored by default. Either have CI publish the directory as an artifact developers download, or commit it if your team is comfortable with the schema living in the repository. Refresh at least every `snapshot.max_age_days`; a nightly CI job against a replica is the usual setup. When the snapshot changes, `check` discards the project's old engine container and builds a new one.
 
-**4. Install the skill** for your agents, as above.
+**4. Install the CLI and the skill** for your agents, as in the [quick start](#quick-start).
 
 ### TimescaleDB
 
@@ -365,7 +390,7 @@ A gate that sometimes guesses is not a gate. If anything needed for an exact pla
 ## Development
 
 ```bash
-git clone https://github.com/evalfirst/db-guard && cd db-guard
+git clone https://github.com/evalfirst/db-guard.git && cd db-guard
 uv sync
 uv run pytest          # needs Docker; tests fail rather than skip without it
 ```

@@ -73,7 +73,7 @@ EOF
 
 Keep the quotes around `'EOF'`: they stop the shell from expanding `$1`. Do not create `payload.json` or any other scratch file in the project. If a payload is too large for a heredoc, write it to the system temp directory and pass `--input <that path>`.
 
-If `db-guard` is not on `PATH`, run it from this skill's directory: `uvx --from <path-to-this-skill> db-guard check --input - <<'EOF' ...`.
+If `db-guard` is not on `PATH`, run it straight from its repository: `uvx --from git+https://github.com/evalfirst/db-guard.git db-guard check --input - <<'EOF' ...`. If that is not possible either, stop and tell the user to install it with `uv tool install git+https://github.com/evalfirst/db-guard.git`.
 
 Exit code 0 is `pass`, 1 is `fail`, 2 is `blocked`. The JSON on stdout is the result.
 
