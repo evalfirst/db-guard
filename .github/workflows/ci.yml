@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-packaging:
+    name: Unit & wheel (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Run non-Docker unit tests
+        run: >-
+          uv run --frozen pytest
+          tests/test_scrub.py
+          tests/test_statement_analysis.py
+          tests/test_snapshot_unit.py
+
+      - name: Build wheel and verify bundled Docker assets
+        run: |
+          uv build --wheel
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/db_guard-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          required = {
+              "db_guard/docker/Dockerfile",
+              "db_guard/docker/db_guard_planner/Makefile",
+              "db_guard/docker/db_guard_planner/db_guard_planner.c",
+          }
+          missing = required - names
+          assert not missing, f"Missing from wheel: {missing}"
+          PY
+
+      - name: Prune uv cache
+        run: uv cache prune --ci
+
+  integration:
+    name: Full suite (PostgreSQL 18 + TimescaleDB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Run full pytest suite
+        run: uv run --frozen pytest -v
+
+      - name: Verify no stray db-guard containers remain
+        if: always()
+        run: |
+          stray=$(docker ps -a --filter "label=db-guard.project" --format "{{.Names}}")
+          if [ -n "$stray" ]; then
+            echo "Stray containers found: $stray"
+            docker rm -f -v $stray
+            exit 1
+          fi
+
+      - name: Prune uv cache
+        run: uv cache prune --ci

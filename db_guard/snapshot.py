@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -198,6 +199,43 @@ def dump_flags(dump_major: int, timescale: bool, lock_wait_timeout_ms: int) -> l
     return flags
 
 
+LOOPBACK_HOSTS = ("", "localhost", "127.0.0.1", "::1")
+
+
+def docker_pg_dump_command(
+    tag: str, pg_env: dict[str, str], flags: list[str], platform: str | None = None
+) -> tuple[list[str], dict[str, str]]:
+    """`docker run ... pg_dump` for a source the local pg_dump is too old for.
+
+    Returns (command, PG* environment).  Values are passed by name (`-e PGPASSWORD`), so
+    no credential appears on the command line.
+
+    A source on this machine's loopback needs different routing per platform:
+
+    - Linux: `host.docker.internal` resolves to the docker0 bridge address, and a port
+      published on 127.0.0.1 only (as a local database or a test container usually is)
+      refuses connections from there.  The container therefore shares the host's network
+      namespace and connects to loopback directly.
+    - macOS / Windows: Docker runs in a VM where `--network host` means the VM, not the
+      machine, so the source is reached through `host.docker.internal`.
+    """
+    platform = sys.platform if platform is None else platform
+    env = dict(pg_env)
+    cmd = [engine.docker_bin(), "run", "--rm"]
+    if env.get("PGHOST", "") in LOOPBACK_HOSTS and platform.startswith("linux"):
+        cmd += ["--network", "host"]
+        # An empty host would make libpq look for a Unix socket inside the container.
+        env["PGHOST"] = env.get("PGHOST") or "127.0.0.1"
+    else:
+        cmd += ["--add-host", "host.docker.internal:host-gateway"]
+        if env.get("PGHOST", "") in LOOPBACK_HOSTS:
+            env["PGHOST"] = "host.docker.internal"
+    for key in env:
+        cmd += ["-e", key]
+    cmd += [tag, "pg_dump", *flags]
+    return cmd, env
+
+
 def _dump_schema(dsn: str, server_major: int, timescale: bool, lock_wait_timeout_ms: int) -> str:
     params = conninfo_to_dict(dsn)
     unknown = [k for k in params if k not in _PG_ENV]
@@ -231,12 +269,7 @@ def _dump_schema(dsn: str, server_major: int, timescale: bool, lock_wait_timeout
                 )
             )
         tag = engine.ensure_image()
-        if host in ("", "localhost", "127.0.0.1", "::1"):
-            pg_env["PGHOST"] = "host.docker.internal"
-        cmd = [engine.docker_bin(), "run", "--rm", "--add-host", "host.docker.internal:host-gateway"]
-        for key in pg_env:
-            cmd += ["-e", key]
-        cmd += [tag, "pg_dump", *flags(18)]
+        cmd, pg_env = docker_pg_dump_command(tag, pg_env, flags(18))
         env = {**os.environ, **pg_env}
 
     proc = subprocess.run(cmd, capture_output=True, env=env, timeout=1800)

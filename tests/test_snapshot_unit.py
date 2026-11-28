@@ -200,3 +200,69 @@ def test_manifest_records_unanalyzed_relations_and_old_manifests_still_load():
     # a manifest written before this field existed
     del manifest["unanalyzed_relations"]
     assert Manifest.model_validate(manifest).unanalyzed_relations == []
+
+
+# ---- dockerized pg_dump: routing to a loopback source ------------------------------------
+
+FLAGS = ["--schema-only", "--lock-wait-timeout=5000"]
+
+
+def _docker_cmd(host, platform, **extra):
+    env = {"PGPORT": "5433", "PGUSER": "snap", "PGPASSWORD": "s3cret", **extra}
+    if host is not None:
+        env["PGHOST"] = host
+    return snapshot.docker_pg_dump_command("db-guard-engine:test", env, FLAGS, platform=platform)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1"])
+def test_linux_reaches_a_loopback_source_through_the_host_network(host):
+    cmd, env = _docker_cmd(host, "linux")
+    assert cmd[1:5] == ["run", "--rm", "--network", "host"]
+    assert env["PGHOST"] == host, "loopback must not be rewritten on Linux"
+    assert "host.docker.internal" not in " ".join(cmd) and "--add-host" not in cmd
+    assert cmd[-4:] == ["db-guard-engine:test", "pg_dump", *FLAGS]
+
+
+@pytest.mark.parametrize("host", ["", None])
+def test_linux_empty_host_becomes_tcp_loopback_not_a_unix_socket(host):
+    cmd, env = _docker_cmd(host, "linux")
+    assert "--network" in cmd and env["PGHOST"] == "127.0.0.1"
+    assert cmd[cmd.index("-e") :].count("PGHOST") == 1
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+@pytest.mark.parametrize("host", ["", None, "localhost", "127.0.0.1", "::1"])
+def test_desktop_platforms_reach_a_loopback_source_through_host_docker_internal(platform, host):
+    cmd, env = _docker_cmd(host, platform)
+    assert "--network" not in cmd
+    assert cmd[1:5] == ["run", "--rm", "--add-host", "host.docker.internal:host-gateway"]
+    assert env["PGHOST"] == "host.docker.internal"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
+def test_a_remote_source_is_never_rerouted(platform):
+    cmd, env = _docker_cmd("db.internal.example", platform)
+    assert env["PGHOST"] == "db.internal.example"
+    assert "--network" not in cmd, "host networking is only for a loopback source"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_credentials_are_passed_by_name_not_on_the_command_line(platform):
+    cmd, env = _docker_cmd("localhost", platform)
+    assert "s3cret" not in " ".join(cmd)
+    passed = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
+    assert sorted(passed) == sorted(env) and "PGPASSWORD" in passed
+    assert env["PGPASSWORD"] == "s3cret" and env["PGPORT"] == "5433"
+
+
+def test_the_callers_environment_is_not_mutated():
+    original = {"PGHOST": "localhost", "PGPORT": "5432"}
+    snapshot.docker_pg_dump_command("img", original, FLAGS, platform="darwin")
+    assert original == {"PGHOST": "localhost", "PGPORT": "5432"}
+
+
+def test_platform_defaults_to_the_running_interpreter(monkeypatch):
+    monkeypatch.setattr(snapshot.sys, "platform", "linux")
+    assert "--network" in snapshot.docker_pg_dump_command("img", {"PGHOST": "localhost"}, FLAGS)[0]
+    monkeypatch.setattr(snapshot.sys, "platform", "win32")
+    assert "--add-host" in snapshot.docker_pg_dump_command("img", {"PGHOST": "localhost"}, FLAGS)[0]
