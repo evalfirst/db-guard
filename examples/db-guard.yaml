@@ -1,0 +1,36 @@
+# db-guard policy. Human-owned: agents must never edit this file.
+# Table sizes are not written here; they come from the snapshot.
+version: 1
+
+snapshot:
+  path: .db-guard/snapshot
+  max_age_days: 7
+
+large_relation_threshold:
+  min_rows: 100000
+  min_bytes: 50000000            # 50 MB (heap pages only, TOAST excluded)
+
+ceilings:
+  max_estimated_rows: 50000      # root Plan Rows
+  max_estimated_bytes: 52428800  # 50 MB, root Plan Rows * Plan Width
+  max_planner_cost: 10000        # root Total Cost
+  max_nested_loop_outer_rows: 1000
+  max_sort_hash_bytes: 67108864  # 64 MB per Sort / Hash node
+
+protected_objects:
+  continuous_aggregates:
+    - events_hourly
+  indexes:
+    - events_ts_idx
+  policies:
+    - events_tenant_isolation
+
+cagg_mappings:
+  - raw_relation: events
+    aggregates:
+      - name: events_hourly
+        bucket_column: bucket
+        granularity: 1 hour
+
+agent:
+  max_iterations: 4

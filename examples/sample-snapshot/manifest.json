@@ -1,0 +1,86 @@
+{
+  "format_version": 1,
+  "created_at": "2026-11-28T16:38:40Z",
+  "source": {
+    "server_version": "16.4 (synthetic)",
+    "server_version_num": 160004,
+    "timescaledb": null
+  },
+  "relation_count": 16,
+  "relations": {
+    "public.orgs": {
+      "rows": 5000.0,
+      "bytes": 655360
+    },
+    "public.orgs_pkey": {
+      "rows": 5000.0,
+      "bytes": 172032
+    },
+    "public.orgs_slug_key": {
+      "rows": 5000.0,
+      "bytes": 172032
+    },
+    "public.users": {
+      "rows": 250000.0,
+      "bytes": 26214400
+    },
+    "public.users_pkey": {
+      "rows": 250000.0,
+      "bytes": 5627904
+    },
+    "public.users_org_id_idx": {
+      "rows": 250000.0,
+      "bytes": 5734400
+    },
+    "public.users_created_at_idx": {
+      "rows": 250000.0,
+      "bytes": 5627904
+    },
+    "public.kinds": {
+      "rows": 40.0,
+      "bytes": 8192
+    },
+    "public.kinds_pkey": {
+      "rows": 40.0,
+      "bytes": 16384
+    },
+    "public.events": {
+      "rows": 2100000.0,
+      "bytes": 4399996928
+    },
+    "public.events_pkey": {
+      "rows": 2100000.0,
+      "bytes": 47194112
+    },
+    "public.events_org_slug_idx": {
+      "rows": 2100000.0,
+      "bytes": 66355200
+    },
+    "public.events_ts_idx": {
+      "rows": 2100000.0,
+      "bytes": 47194112
+    },
+    "public.events_hourly": {
+      "rows": 600000.0,
+      "bytes": 60620800
+    },
+    "public.events_hourly_org_bucket_kind_idx": {
+      "rows": 600000.0,
+      "bytes": 37683200
+    },
+    "public.events_hourly_bucket_idx": {
+      "rows": 600000.0,
+      "bytes": 13516800
+    }
+  },
+  "planner_settings": {},
+  "files": {
+    "schema.sql": "6380c18a43355aebb75a7dac727d28b7d80d31a0a323505a2f87982cbfcddb80",
+    "stats.sql": "7ca0704e0479ef6a151769d5caed76f353d167414edd88300f04a51b6dc9fdd3"
+  },
+  "pii_scrub": {
+    "verified": true,
+    "stats_sha256": "7ca0704e0479ef6a151769d5caed76f353d167414edd88300f04a51b6dc9fdd3"
+  },
+  "checksum": "4d1230f8cd33f1ce3cec06d0665d418eb7fe493a6b45ccdef306a8704b0906f2"
+}

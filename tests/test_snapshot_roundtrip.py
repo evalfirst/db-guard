@@ -1,0 +1,219 @@
+"""`db-guard snapshot` against a real source database that holds PII-like rows.
+
+A throwaway PostgreSQL container is seeded and ANALYZEd so pg_statistic really
+contains most-common-values and histograms.  The snapshot must contain none of
+it, must not have read the tables, and must drive `db-guard check` end to end.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import time
+
+import psycopg
+import pytest
+
+from db_guard import engine, scrub, snapshot
+from db_guard.config import load_snapshot
+from db_guard.runner import run_check
+
+from .conftest import ROOT, stop_project
+
+SOURCE = "db-guard-test-source"
+PASSWORD = "sourcepw"
+
+SEED = """
+CREATE ROLE app_reader NOLOGIN;
+CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    email text NOT NULL,
+    country text NOT NULL,
+    signup_at timestamptz NOT NULL
+);
+CREATE INDEX customers_country_idx ON customers (country);
+CREATE INDEX customers_lower_email_idx ON customers (lower(email));
+ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+CREATE POLICY customers_read ON customers FOR SELECT TO app_reader USING (true);
+INSERT INTO customers
+SELECT g, 'secret-user-' || g || '@pii.example', (ARRAY['ZZ-ALPHA','ZZ-BRAVO','ZZ-CHARLIE'])[1 + g % 3],
+       timestamptz '2026-01-01' + g * interval '1 minute'
+FROM generate_series(1, 200000) g;
+CREATE TABLE tiny (code text PRIMARY KEY, label text);
+INSERT INTO tiny VALUES ('a', 'Alpha'), ('b', 'Bravo');
+ANALYZE;
+"""
+
+
+@pytest.fixture(scope="module")
+def source(docker_required):
+    tag = engine.ensure_image()
+    engine.remove_containers([SOURCE])
+    run = engine.docker(
+        ["run", "-d", "--name", SOURCE, "-e", f"POSTGRES_PASSWORD={PASSWORD}", "-p", "127.0.0.1::5432", tag,
+         "postgres", "-c", "log_statement=all", "-c", "autovacuum=off"]
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    try:
+        port = None
+        for _ in range(40):
+            out = engine.docker(["port", SOURCE, "5432/tcp"]).stdout.decode().strip()
+            if out:
+                port = int(out.splitlines()[0].rsplit(":", 1)[1])
+                break
+            time.sleep(0.25)
+        dsn = f"postgresql://postgres:{PASSWORD}@127.0.0.1:{port}/postgres"
+        for _ in range(240):
+            try:
+                with psycopg.connect(dsn, connect_timeout=3) as conn:
+                    conn.execute(SEED)
+                break
+            except psycopg.OperationalError:
+                time.sleep(0.25)
+        else:
+            pytest.fail("source database did not start")
+        yield dsn
+    finally:
+        engine.remove_containers([SOURCE])
+
+
+@pytest.fixture(scope="module")
+def exported(source, tmp_path_factory):
+    project = tmp_path_factory.mktemp("roundtrip")
+    shutil.copy(ROOT / "examples" / "db-guard.yaml", project / "db-guard.yaml")
+    config_path = project / "db-guard.yaml"
+    text = config_path.read_text()
+    text = text[: text.index("protected_objects:")] + (
+        "protected_objects:\n  policies:\n    - customers_read\n\nagent:\n  max_iterations: 4\n"
+    )
+    config_path.write_text(text)
+    # mark where the seed ends in the source's statement log
+    with psycopg.connect(source) as conn:
+        conn.execute("SELECT 'db-guard-snapshot-starts-here'")
+    manifest = snapshot.export(source, project / ".db-guard" / "snapshot")
+    yield config_path, manifest
+    stop_project(config_path)
+
+
+def test_source_really_holds_value_bearing_statistics(source):
+    with psycopg.connect(source) as conn:
+        mcv, hist = conn.execute(
+            "SELECT count(most_common_vals), count(histogram_bounds) FROM pg_stats WHERE tablename = 'customers'"
+        ).fetchone()
+    assert mcv > 0 and hist > 0
+
+
+def test_snapshot_contains_no_values(exported):
+    config_path, manifest = exported
+    snap_dir = config_path.parent / ".db-guard" / "snapshot"
+    everything = "".join((snap_dir / f).read_text(encoding="utf-8") for f in ("schema.sql", "stats.sql", "manifest.json"))
+    for forbidden in scrub.FORBIDDEN_STATS:
+        assert forbidden not in everything
+    for leaked in ("secret-user", "pii.example", "ZZ-ALPHA", "ZZ-BRAVO", "Alpha", "Bravo"):
+        assert leaked not in everything
+    assert not re.search(r"^(COPY|INSERT)\b", everything, re.M)
+    assert manifest["pii_scrub"]["verified"] is True
+
+
+def test_snapshot_statistics_match_the_source(exported):
+    config_path, manifest = exported
+    snap = load_snapshot(config_path.parent / ".db-guard" / "snapshot", max_age_days=1)
+    rels = {r.name: r for r in snap.stats.relations}
+    assert rels["customers"].reltuples == 200_000 and rels["customers"].relpages > 1000
+    assert rels["customers_pkey"].reltuples == 200_000
+    cols = {(a.table, a.column): a.values for a in snap.stats.attributes}
+    assert cols[("customers", "country")]["n_distinct"] == 3
+    assert cols[("customers", "id")]["n_distinct"] == -1
+    assert set(cols[("customers", "email")]) <= {"null_frac", "avg_width", "n_distinct", "correlation"}
+    assert manifest["source"]["server_version_num"] // 10000 == 18
+    assert manifest["planner_settings"]["random_page_cost"] == "4"
+
+
+def test_snapshot_never_read_user_tables(exported):
+    """The source logs every statement; none after the seed may read a user table."""
+    logs = engine.docker(["logs", SOURCE]).stderr.decode(errors="replace")
+    after = logs.split("db-guard-snapshot-starts-here", 1)[1]
+    statements = re.findall(r"(?:LOG:\s+(?:statement|execute [^:]*): )(.*?)(?=\n\d{4}-\d\d-\d\d |\Z)", after, re.S)
+    assert len(statements) > 10, "expected the catalog queries and pg_dump to be logged"
+    reads = [s for s in statements if re.search(r"\b(FROM|JOIN)\s+(ONLY\s+)?(public\.)?\"?(customers|tiny)\b", s, re.I)]
+    assert reads == []
+    assert not any(re.match(r"\s*COPY\b", s, re.I) for s in statements)
+    # pg_dump is expected to lock the tables, which is why the role needs SELECT privilege
+    assert any("LOCK TABLE" in s and "customers" in s for s in statements)
+
+
+def test_check_runs_on_the_exported_snapshot(exported):
+    config_path, _ = exported
+    payload = {
+        "migrations": ["CREATE INDEX customers_signup_idx ON customers (signup_at)"],
+        "queries": [
+            {"id": "by_country", "sql": "SELECT id, email FROM customers WHERE country = $1"},
+            {"id": "by_id", "sql": "SELECT id, email FROM customers WHERE id = $1"},
+            {"id": "by_email", "sql": "SELECT id FROM customers WHERE lower(email) = $1"},
+        ],
+    }
+    report, code = run_check(config_path, json.dumps(payload))
+    assert report["verdict"] == "fail" and code == 1, report
+    by = {r["query_id"]: r for r in report["results"]}
+
+    # 200k rows / 3 countries, estimated from n_distinct alone
+    assert by["by_country"]["verdict"] == "fail"
+    assert by["by_country"]["plan_summary"]["estimated_rows"] == 66_667
+    assert by["by_id"]["verdict"] == "pass" and by["by_id"]["plan_summary"]["estimated_rows"] == 1
+    assert by["by_email"]["verdict"] == "pass"
+
+    hazard = next(c for c in report["migrations"][0]["checks"] if c["name"] == "ddl_lock_hazard")
+    assert hazard["pass"] is False and hazard["relation"] == "public.customers"
+    assert hazard["table_approx_rows"] == 200_000
+
+
+def test_verify_snapshot_cli(exported):
+    config_path, _ = exported
+    out = subprocess.run(
+        ["uv", "run", "db-guard", "verify-snapshot", "--config", str(config_path)], capture_output=True, cwd=ROOT
+    )
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout)["verdict"] == "ok"
+
+
+# ---- pg_dump lock safety ---------------------------------------------------------
+
+
+def test_pg_dump_always_gets_a_lock_wait_timeout():
+    for major in (14, 17, 18):
+        for timescale in (False, True):
+            flags = snapshot.dump_flags(major, timescale, 5000)
+            assert "--schema-only" in flags and "--lock-wait-timeout=5000" in flags
+    assert "--lock-wait-timeout=250" in snapshot.dump_flags(17, False, 250)
+    assert snapshot.DEFAULT_LOCK_WAIT_TIMEOUT_MS == 5000
+
+
+def test_snapshot_fails_fast_when_a_table_is_exclusively_locked(source, tmp_path):
+    """A busy source must make the snapshot give up, not queue behind the lock."""
+    out = tmp_path / "snapshot"
+    with psycopg.connect(source) as blocker:
+        blocker.execute("LOCK TABLE customers IN ACCESS EXCLUSIVE MODE")
+        started = time.monotonic()
+        with pytest.raises(Exception) as err:
+            snapshot.export(source, out, lock_wait_timeout_ms=500)
+        elapsed = time.monotonic() - started
+        blocker.rollback()
+    assert [m.code for m in err.value.items] == ["SOURCE_LOCK_TIMEOUT"]
+    assert err.value.items[0].detail.startswith("pg_dump could not get a lock on the source within 500 ms")
+    assert elapsed < 30, f"snapshot waited {elapsed:.1f}s on a locked table"
+    assert not out.exists(), "nothing may be written when the dump fails"
+    # and once the lock is gone the same call succeeds
+    assert snapshot.export(source, out, lock_wait_timeout_ms=500)["pii_scrub"]["verified"] is True
+
+
+def test_cli_exposes_the_lock_wait_timeout(source, tmp_path, capsys):
+    from db_guard.cli import main
+
+    with psycopg.connect(source) as blocker:
+        blocker.execute("LOCK TABLE tiny IN ACCESS EXCLUSIVE MODE")
+        code = main(["snapshot", "--dsn", source, "--out", str(tmp_path / "s"), "--lock-wait-timeout-ms", "300"])
+        blocker.rollback()
+    report = json.loads(capsys.readouterr().out)
+    assert code == 2 and report["missing"][0]["code"] == "SOURCE_LOCK_TIMEOUT", report

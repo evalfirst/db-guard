@@ -1,0 +1,3 @@
+# Snapshot files are hashed byte-for-byte and the engine image tag is derived
+# from the Docker sources, so line endings must not change on checkout.
+* text=auto eol=lf

@@ -1,0 +1,6 @@
+.db-guard/
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+dist/
