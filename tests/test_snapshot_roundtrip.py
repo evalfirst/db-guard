@@ -44,6 +44,12 @@ FROM generate_series(1, 200000) g;
 CREATE TABLE tiny (code text PRIMARY KEY, label text);
 INSERT INTO tiny VALUES ('a', 'Alpha'), ('b', 'Bravo');
 ANALYZE;
+-- people and services that can log in but that no schema object refers to
+CREATE ROLE jdoe_employee LOGIN;
+CREATE ROLE "svc-billing-prod" LOGIN;
+-- filled after ANALYZE and never analyzed itself (autovacuum is off): reltuples = -1
+CREATE TABLE never_analyzed (id bigint PRIMARY KEY, note text);
+INSERT INTO never_analyzed SELECT g, 'n' FROM generate_series(1, 50000) g;
 """
 
 
@@ -217,3 +223,72 @@ def test_cli_exposes_the_lock_wait_timeout(source, tmp_path, capsys):
         blocker.rollback()
     report = json.loads(capsys.readouterr().out)
     assert code == 2 and report["missing"][0]["code"] == "SOURCE_LOCK_TIMEOUT", report
+
+
+# ---- roles, never-analyzed tables, DSN options -----------------------------------------
+
+
+def test_only_policy_roles_reach_the_snapshot(exported, source):
+    config_path, _ = exported
+    snap_dir = config_path.parent / ".db-guard" / "snapshot"
+    everything = "".join((snap_dir / f).read_text(encoding="utf-8") for f in ("schema.sql", "stats.sql", "manifest.json"))
+    with psycopg.connect(source) as conn:
+        server_roles = {r[0] for r in conn.execute("SELECT rolname FROM pg_roles WHERE rolname !~ '^pg_'")}
+    assert {"app_reader", "jdoe_employee", "svc-billing-prod"} <= server_roles
+
+    # the role a policy names is stubbed so the policy loads ...
+    assert 'CREATE ROLE "app_reader" NOLOGIN' in everything
+    assert "CREATE POLICY customers_read ON public.customers FOR SELECT TO app_reader" in everything
+    # ... and nobody else on the server is mentioned anywhere
+    for unrelated in ("jdoe_employee", "svc-billing-prod", "postgres"):
+        assert unrelated not in everything, unrelated
+
+
+def test_policy_with_its_role_loads_and_is_protected(exported):
+    config_path, _ = exported  # this project protects the policy customers_read
+    report, code = run_check(config_path, json.dumps({"migrations": ["DROP POLICY customers_read ON customers"]}))
+    assert code == 1, report
+    violation = next(c for c in report["migrations"][0]["checks"] if c["name"] == "protected_object_violation")
+    assert violation["pass"] is False and violation["object_name"] == "public.customers.customers_read"
+
+
+def test_never_analyzed_table_gets_no_statistics(exported, source):
+    config_path, manifest = exported
+    with psycopg.connect(source) as conn:
+        assert conn.execute("SELECT reltuples FROM pg_class WHERE relname = 'never_analyzed'").fetchone()[0] == -1
+    assert manifest["unanalyzed_relations"] == ["public.never_analyzed"]
+    assert "public.never_analyzed" not in manifest["relations"]
+
+    snap = load_snapshot(config_path.parent / ".db-guard" / "snapshot", max_age_days=1)
+    assert "never_analyzed" not in {r.name for r in snap.stats.relations}
+    assert not [a for a in snap.stats.attributes if a.table == "never_analyzed"]
+    # no relation line anywhere claims a table has zero or negative rows it was never counted for
+    assert all(r.reltuples >= 0 for r in snap.stats.relations)
+
+    # In the engine the table exists with reltuples = -1, exactly as on the source:
+    # unknown size, which PostgreSQL prices with its default guess, not as an empty table.
+    report, _ = run_check(config_path, json.dumps({"queries": [{"id": "q", "sql": "SELECT id, note FROM never_analyzed"}]}))
+    assert report["results"][0]["plan_summary"]["estimated_rows"] > 100, report
+
+
+def test_dsn_options_survive_on_the_live_connection(source, tmp_path, monkeypatch):
+    real_connect = psycopg.connect
+    seen = {}
+
+    def recording_connect(dsn, **kwargs):
+        conn = real_connect(dsn, **kwargs)
+        if "options" in kwargs:  # the exporter's catalog session
+            seen["options"] = kwargs["options"]
+            seen["settings"] = conn.execute(
+                "SELECT current_setting('statement_timeout'), current_setting('default_transaction_read_only'), "
+                "current_setting('lock_timeout')"
+            ).fetchone()
+        return conn
+
+    monkeypatch.setattr(snapshot.psycopg, "connect", recording_connect)
+    dsn = source + "?options=-c%20statement_timeout%3D54321"
+    manifest = snapshot.export(dsn, tmp_path / "s", lock_wait_timeout_ms=4321)
+    assert manifest["pii_scrub"]["verified"] is True
+    assert seen["options"] == "-c statement_timeout=54321 -c default_transaction_read_only=on -c lock_timeout=4321"
+    # the DSN's own option and both of db-guard's are in force on the server
+    assert seen["settings"] == ("54321ms", "on", "4321ms")

@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "created_at": "2026-11-28T16:38:40Z",
+  "created_at": "2026-11-28T18:20:30Z",
   "source": {
     "server_version": "16.4 (synthetic)",
     "server_version_num": 160004,
@@ -74,6 +74,7 @@
     }
   },
   "planner_settings": {},
+  "unanalyzed_relations": [],
   "files": {
     "schema.sql": "6380c18a43355aebb75a7dac727d28b7d80d31a0a323505a2f87982cbfcddb80",
     "stats.sql": "7ca0704e0479ef6a151769d5caed76f353d167414edd88300f04a51b6dc9fdd3"

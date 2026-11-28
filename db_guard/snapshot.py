@@ -30,7 +30,14 @@ _USER_NS = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname 
 QUERIES = {
     "version": "SELECT pg_catalog.current_setting('server_version_num')::int, pg_catalog.current_setting('server_version')",
     "timescale": "SELECT e.extversion FROM pg_catalog.pg_extension e WHERE e.extname = 'timescaledb'",
-    "roles": "SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname !~ '^pg_' ORDER BY 1",
+    # Only roles that row-level-security policies name.  The server's other roles
+    # (people's logins, service accounts) are never read.
+    "policy_roles": """
+        SELECT DISTINCT r.rolname
+        FROM pg_catalog.pg_policy p
+        JOIN pg_catalog.pg_roles r ON r.oid = ANY(p.polroles)
+        WHERE r.rolname !~ '^pg_'
+        ORDER BY 1""",
     "planner_settings": "SELECT s.name, pg_catalog.current_setting(s.name) FROM pg_catalog.pg_settings s WHERE s.name = ANY(%s)",
     "relations": f"""
         SELECT c.oid::bigint, n.nspname, c.relname, c.relkind::text, c.relpages::bigint,
@@ -251,6 +258,19 @@ def _dump_schema(dsn: str, server_major: int, timescale: bool, lock_wait_timeout
     return proc.stdout.decode("utf-8").replace("\r\n", "\n")
 
 
+def referenced_roles(candidates: list[str], dump: str) -> list[str]:
+    """Roles that need a stub so the dumped DDL loads: those a statement in it names.
+
+    A policy role whose policy was not dumped (excluded schema, flattened object)
+    is left out, so no role name reaches schema.sql unless the schema itself uses it.
+    """
+    out = []
+    for role in candidates:
+        if re.search(r'(?<![\w"])"?' + re.escape(role) + r'"?(?![\w"])', dump):
+            out.append(role)
+    return out
+
+
 def _strip_timescale(dump: str) -> str:
     """Drop every dumped object that refers to TimescaleDB internals."""
     cuts = [m.start() for m in _DUMP_HEADER.finditer(dump)]
@@ -339,7 +359,7 @@ def _collect(conn: psycopg.Connection) -> Source:
         version_num=version_num,
         version=version,
         ts_version=ts_rows[0][0] if ts_rows else None,
-        roles=[r[0] for r in _catalog(conn, "roles")],
+        roles=[r[0] for r in _catalog(conn, "policy_roles")],
         planner=dict(_catalog(conn, "planner_settings", (list(PLANNER_SETTINGS),))),
         relations=_catalog(conn, "relations"),
         indexes=[],
@@ -360,6 +380,17 @@ def _collect(conn: psycopg.Connection) -> Source:
     return src
 
 
+def session_options(dsn: str, lock_wait_timeout_ms: int) -> str:
+    """`options` for the catalog session: the DSN's own, then db-guard's.
+
+    Some providers route on this parameter (Neon's `options=endpoint=...`), so it must
+    survive.  db-guard's settings come last and therefore win over a conflicting -c.
+    """
+    existing = (conninfo_to_dict(dsn).get("options") or "").strip()
+    ours = f"-c default_transaction_read_only=on -c lock_timeout={int(lock_wait_timeout_ms)}"
+    return f"{existing} {ours}" if existing else ours
+
+
 def export(
     dsn: str,
     out_dir: Path,
@@ -372,7 +403,7 @@ def export(
         conn = psycopg.connect(
             dsn,
             autocommit=True,
-            options=f"-c default_transaction_read_only=on -c lock_timeout={int(lock_wait_timeout_ms)}",
+            options=session_options(dsn, lock_wait_timeout_ms),
             connect_timeout=15,
         )
     except psycopg.Error as e:
@@ -406,9 +437,17 @@ def export(
 
     # relation stats keyed by (schema, name): [relpages, reltuples, relallvisible]
     rel_stats: dict[tuple[str, str], list] = {}
+    # reltuples = -1 means "never analyzed", which is unknown, not empty.  Writing 0 rows
+    # for such a table would make every query on it look free, so it gets no statistics.
+    never_analyzed: set[tuple[str, str]] = set()
     for _oid, schema, name, kind, pages, tuples, allvis in relations:
-        if kind in "rmi" and (pages > 0 or tuples >= 0):
-            rel_stats[(schema, name)] = [pages, max(tuples, 0.0), allvis]
+        if kind not in "rmi":
+            continue
+        if tuples < 0:
+            if kind in "rm":
+                never_analyzed.add((schema, name))
+            continue
+        rel_stats[(schema, name)] = [pages, tuples, allvis]
     # column stats keyed by (schema, table, column, inherited)
     att_stats: dict[tuple, tuple] = {
         (s, t, a, inh): (nf, w, nd, corr) for s, t, a, inh, nf, w, nd, corr in src.col_stats
@@ -419,16 +458,17 @@ def export(
     if ts_version:
         ts_info = _flatten_timescale(
             src.hypertables, src.inherits, src.caggs, rel_by_name, rel_by_oid, indexes, src.view_columns,
-            rel_stats, att_stats, extra_ddl,
+            rel_stats, att_stats, extra_ddl, never_analyzed,
         )  # fmt: skip
         ts_info["version"] = ts_version
+    unanalyzed = sorted(f"{s}.{n}" for s, n in never_analyzed if (s, n) not in rel_stats)
 
     dump = _dump_schema(dsn, major, bool(ts_version), lock_wait_timeout_ms)
     if ts_version:
         dump = _strip_timescale(dump)
 
     prelude = ["-- db-guard schema snapshot (DDL only, no rows)"]
-    for role in roles:
+    for role in referenced_roles(roles, dump):
         prelude.append(
             "DO $dbguard$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = "
             f"{_lit(role)}) THEN CREATE ROLE {_ident(role)} NOLOGIN; END IF; END $dbguard$;"
@@ -454,6 +494,7 @@ def export(
             server_version_num=version_num,
             planner_settings=planner,
             timescaledb=ts_info,
+            unanalyzed_relations=unanalyzed,
             now=now,
         )
     except ValueError as e:
@@ -470,8 +511,9 @@ def export(
 
 
 def _flatten_timescale(
-    hypertables, inherits, caggs, rel_by_name, rel_by_oid, indexes, view_columns, rel_stats, att_stats, extra_ddl
-) -> dict:
+    hypertables, inherits, caggs, rel_by_name, rel_by_oid, indexes, view_columns, rel_stats, att_stats, extra_ddl,
+    never_analyzed=None,
+) -> dict:  # fmt: skip
     """Rewrite hypertables and continuous aggregates as plain tables with summed chunk statistics."""
     chunks_of: dict[int, list[int]] = defaultdict(list)
     for parent_oid, child_oid in inherits:
@@ -500,20 +542,37 @@ def _flatten_timescale(
         if parent is None:
             continue
 
+        # A continuous aggregate becomes a table with the view's columns.  Its
+        # materialization chunks can carry other columns (partial-aggregate state in the
+        # older format, internal bookkeeping); statistics for those have no column to
+        # attach to and would make pg_restore_attribute_stats() fail at load.
+        cols: list[tuple[str, str]] = []
+        if is_cagg:
+            view = rel_by_name.get(target)
+            cols = view_columns.get(view[0], []) if view else []
+            if not cols:
+                continue  # no table can be emitted, so no statistics either
+        allowed = {name for name, _ in cols} if is_cagg else None
+
         pages = tuples = allvis = 0.0
+        analyzed_chunks = 0
         col_parts: dict[str, list] = defaultdict(list)
         idx_totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
         for chunk_oid in chunks_of.get(parent[0], ()):
             chunk = rel_by_oid.get(chunk_oid)
             if chunk is None:
                 continue
+            if chunk[5] < 0:
+                continue  # a never-analyzed chunk contributes nothing known
+            analyzed_chunks += 1
             c_schema, c_name = chunk[1], chunk[2]
-            c_rows = max(chunk[5], 0.0)
+            c_rows = chunk[5]
             pages += chunk[4]
             tuples += c_rows
             allvis += chunk[6]
             for a, vals in stats_by_table.get((c_schema, c_name), ()):
-                col_parts[a].append((c_rows, vals))
+                if allowed is None or a in allowed:
+                    col_parts[a].append((c_rows, vals))
             for idx_oid, definition in idx_by_table.get(chunk[0], ()):
                 i = rel_by_oid.get(idx_oid)
                 if i:
@@ -521,15 +580,17 @@ def _flatten_timescale(
                     tot[0] += i[4]
                     tot[1] += max(i[5], 0.0)
 
-        rel_stats[target] = [int(pages), tuples, int(allvis)]
-        for column, parts in col_parts.items():
-            att_stats[(target[0], target[1], column, False)] = _merge_column_stats(parts)
+        if analyzed_chunks:
+            rel_stats[target] = [int(pages), tuples, int(allvis)]
+            for column, parts in col_parts.items():
+                att_stats[(target[0], target[1], column, False)] = _merge_column_stats(parts)
+        else:
+            # no chunk has statistics: unknown size, not zero rows
+            rel_stats.pop(target, None)
+            if never_analyzed is not None:
+                never_analyzed.add(target)
 
         if is_cagg:
-            view = rel_by_name.get(target)
-            cols = view_columns.get(view[0], []) if view else []
-            if not cols:
-                continue
             qualified = f"{_ident(target[0])}.{_ident(target[1])}"
             extra_ddl.append(
                 f"CREATE TABLE {qualified} (\n    " + ",\n    ".join(f"{_ident(n)} {t}" for n, t in cols) + "\n);"
@@ -556,5 +617,7 @@ def _flatten_timescale(
         del rel_stats[key]
     for key in [k for k in att_stats if _TS_INTERNAL.search(k[0])]:
         del att_stats[key]
+    if never_analyzed is not None:
+        never_analyzed.difference_update([k for k in never_analyzed if _TS_INTERNAL.search(k[0])])
 
     return {"flattened": True, "hypertables": sorted(flattened_hypertables), "continuous_aggregates": sorted(flattened_caggs)}

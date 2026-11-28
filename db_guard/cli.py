@@ -57,6 +57,7 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
             "created_at": manifest["created_at"],
             "source_version": manifest["source"]["server_version"],
             "relation_count": manifest["relation_count"],
+            "unanalyzed_relations": manifest["unanalyzed_relations"],
             "timescaledb": manifest["source"]["timescaledb"],
             "pii_scrub_verified": True,
             "checksum": manifest["checksum"],

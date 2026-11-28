@@ -114,6 +114,8 @@ class Manifest(_Strict):
     relation_count: int
     relations: dict[str, RelationInfo]
     planner_settings: dict[str, str] = {}
+    # Tables with no statistics on the source (never analyzed); they carry none here either.
+    unanalyzed_relations: list[str] = []
     files: dict[str, str]
     pii_scrub: PiiScrub
     checksum: str
@@ -270,6 +272,7 @@ def build_manifest(
     server_version_num: int,
     planner_settings: dict[str, str] | None = None,
     timescaledb: dict | None = None,
+    unanalyzed_relations: list[str] | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Build manifest.json content.  Refuses stats that fail the PII gate."""
@@ -296,6 +299,7 @@ def build_manifest(
         "relation_count": len(relations),
         "relations": relations,
         "planner_settings": planner_settings,
+        "unanalyzed_relations": sorted(unanalyzed_relations or []),
         "files": {"schema.sql": schema_hash, "stats.sql": stats_hash},
         "pii_scrub": {"verified": True, "stats_sha256": stats_hash},
         "checksum": snapshot_checksum(schema_hash, stats_hash, planner_settings),

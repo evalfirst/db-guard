@@ -149,6 +149,9 @@ db_guard_get_relation_info(PlannerInfo *root, Oid relationObjectId,
 
 	if (heap.tuples < 0)
 		heap.tuples = 0;
+	/* relpages is a signed int4 in pg_class; never let it wrap the unsigned BlockNumber */
+	if (heap.pages < 0)
+		heap.pages = 0;
 
 	rel->pages = (BlockNumber) heap.pages;
 	rel->tuples = heap.tuples;
