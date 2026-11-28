@@ -35,6 +35,60 @@ PLANNER_SETTINGS = (
 )
 
 
+# Settings that steer or re-price the planner.  Naming one in a statement that
+# also sets configuration is treated as an attempt to force a plan.
+FORBIDDEN_GUCS = frozenset(
+    """
+    enable_async_append enable_bitmapscan enable_distinct_reordering enable_gathermerge
+    enable_group_by_reordering enable_hashagg enable_hashjoin enable_incremental_sort
+    enable_indexonlyscan enable_indexscan enable_material enable_memoize enable_mergejoin
+    enable_nestloop enable_parallel_append enable_parallel_hash enable_partition_pruning
+    enable_partitionwise_aggregate enable_partitionwise_join enable_presorted_aggregate
+    enable_self_join_elimination enable_seqscan enable_sort enable_tidscan
+    random_page_cost seq_page_cost cpu_tuple_cost cpu_index_tuple_cost cpu_operator_cost
+    parallel_setup_cost parallel_tuple_cost effective_cache_size work_mem hash_mem_multiplier
+    jit jit_above_cost jit_inline_above_cost jit_optimize_above_cost
+    join_collapse_limit from_collapse_limit geqo geqo_threshold plan_cache_mode
+    cursor_tuple_fraction constraint_exclusion default_statistics_target
+    max_parallel_workers_per_gather min_parallel_table_scan_size min_parallel_index_scan_size
+    recursive_worktable_factor session_preload_libraries local_preload_libraries
+    """.split()
+)
+
+
+_SEARCH_PATH_ITEM = re.compile(r'^(?:\$user|"\$user"|[^\W\d]\w*|"[^"\\,;\x00-\x1f]+")$')
+_CUSTOM_SETTING = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)+$")
+
+
+def valid_search_path(value: str) -> bool:
+    """A plain comma-separated list of schema identifiers and `$user`, nothing else."""
+    items = [i.strip() for i in value.split(",")]
+    return 0 < len(items) <= 32 and all(_SEARCH_PATH_ITEM.match(i) for i in items)
+
+
+def check_session_setting(name: str, value: str) -> str | None:
+    """Why this setting may not be declared in db-guard.yaml, or None if it may.
+
+    Allowed: `search_path`, and custom `namespace.name` settings that application
+    views and functions read with current_setting().  Everything else is refused,
+    planner settings first of all: those come from the snapshot, not from policy.
+    """
+    lowered = name.lower()
+    if lowered in FORBIDDEN_GUCS:
+        return f"'{name}' is a planner setting; planner settings come from the snapshot and cannot be declared here"
+    if len(value) > 1000 or "\x00" in value:
+        return f"the value of '{name}' is too long or contains a NUL byte"
+    if lowered == "search_path":
+        if not valid_search_path(value):
+            return "search_path must be a comma-separated list of schema names (and $user)"
+        return None
+    if not _CUSTOM_SETTING.match(name):
+        return f"'{name}' is a server setting; only search_path and custom 'namespace.name' settings are allowed"
+    if lowered.startswith("db_guard."):
+        return f"'{name}' uses the reserved db_guard prefix"
+    return None
+
+
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,7 +142,19 @@ class Config(_Strict):
     ceilings: Ceilings
     protected_objects: ProtectedObjects = ProtectedObjects()
     cagg_mappings: list[CaggMapping] = []
+    # Settings applied to the evaluation session: search_path and custom namespace.name
+    # settings only.  Declared here by a human, never exported from the source database.
+    session_settings: dict[str, str] = {}
     agent: AgentCfg = AgentCfg()
+
+    @field_validator("session_settings")
+    @classmethod
+    def _allowed_session_settings(cls, v: dict[str, str]) -> dict[str, str]:
+        for name, value in v.items():
+            problem = check_session_setting(name, value)
+            if problem:
+                raise ValueError(problem)
+        return v
 
 
 class ManifestSource(_Strict):
@@ -114,11 +180,20 @@ class Manifest(_Strict):
     relation_count: int
     relations: dict[str, RelationInfo]
     planner_settings: dict[str, str] = {}
+    # The source session's search_path, so unqualified names resolve as they do there.
+    search_path: str | None = None
     # Tables with no statistics on the source (never analyzed); they carry none here either.
     unanalyzed_relations: list[str] = []
     files: dict[str, str]
     pii_scrub: PiiScrub
     checksum: str
+
+    @field_validator("search_path")
+    @classmethod
+    def _plain_search_path(cls, v: str | None) -> str | None:
+        if v is not None and not valid_search_path(v):
+            raise ValueError("search_path is not a plain list of schema names")
+        return v
 
     @field_validator("planner_settings")
     @classmethod
@@ -273,6 +348,7 @@ def build_manifest(
     planner_settings: dict[str, str] | None = None,
     timescaledb: dict | None = None,
     unanalyzed_relations: list[str] | None = None,
+    search_path: str | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Build manifest.json content.  Refuses stats that fail the PII gate."""
@@ -299,6 +375,7 @@ def build_manifest(
         "relation_count": len(relations),
         "relations": relations,
         "planner_settings": planner_settings,
+        "search_path": search_path,
         "unanalyzed_relations": sorted(unanalyzed_relations or []),
         "files": {"schema.sql": schema_hash, "stats.sql": stats_hash},
         "pii_scrub": {"verified": True, "stats_sha256": stats_hash},

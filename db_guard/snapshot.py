@@ -21,7 +21,7 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from . import engine, scrub
-from .config import PLANNER_SETTINGS, build_manifest, write_snapshot
+from .config import PLANNER_SETTINGS, build_manifest, valid_search_path, write_snapshot
 from .report import Blocked, Missing
 
 MIN_SOURCE_MAJOR, MAX_SOURCE_MAJOR = 14, 18
@@ -30,6 +30,9 @@ _USER_NS = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname 
 
 QUERIES = {
     "version": "SELECT pg_catalog.current_setting('server_version_num')::int, pg_catalog.current_setting('server_version')",
+    # One named setting.  pg_db_role_setting is deliberately not read: custom settings
+    # stored there can hold secrets, so teams declare the ones they need in db-guard.yaml.
+    "search_path": "SELECT pg_catalog.current_setting('search_path')",
     "timescale": "SELECT e.extversion FROM pg_catalog.pg_extension e WHERE e.extname = 'timescaledb'",
     # Only roles that row-level-security policies name.  The server's other roles
     # (people's logins, service accounts) are never read.
@@ -363,6 +366,7 @@ class Source:
     version: str
     ts_version: str | None
     roles: list[str]
+    search_path: str | None
     planner: dict[str, str]
     relations: list[tuple]
     indexes: list[tuple]
@@ -393,6 +397,7 @@ def _collect(conn: psycopg.Connection) -> Source:
         version=version,
         ts_version=ts_rows[0][0] if ts_rows else None,
         roles=[r[0] for r in _catalog(conn, "policy_roles")],
+        search_path=_catalog(conn, "search_path")[0][0],
         planner=dict(_catalog(conn, "planner_settings", (list(PLANNER_SETTINGS),))),
         relations=_catalog(conn, "relations"),
         indexes=[],
@@ -528,6 +533,8 @@ def export(
             planner_settings=planner,
             timescaledb=ts_info,
             unanalyzed_relations=unanalyzed,
+            # anything but a plain list of schema names is dropped rather than stored
+            search_path=src.search_path if src.search_path and valid_search_path(src.search_path) else None,
             now=now,
         )
     except ValueError as e:

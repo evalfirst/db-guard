@@ -1,6 +1,6 @@
 [project]
 name = "db-guard"
-version = "0.1.1"
+version = "0.2.0"
 description = "Strict numerical eval gate for new SQL and migrations against an existing PostgreSQL system"
 readme = "README.md"
 license = "MIT"

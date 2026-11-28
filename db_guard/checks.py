@@ -18,29 +18,9 @@ from sqlglot.tokens import TokenType
 # sqlglot warns when it keeps a statement as an opaque Command; that is expected here.
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
-from .config import Config
+from .config import FORBIDDEN_GUCS, Config
 
 BLCKSZ = 8192
-
-# Settings that steer or re-price the planner.  Naming one in a statement that
-# also sets configuration is treated as an attempt to force a plan.
-FORBIDDEN_GUCS = frozenset(
-    """
-    enable_async_append enable_bitmapscan enable_distinct_reordering enable_gathermerge
-    enable_group_by_reordering enable_hashagg enable_hashjoin enable_incremental_sort
-    enable_indexonlyscan enable_indexscan enable_material enable_memoize enable_mergejoin
-    enable_nestloop enable_parallel_append enable_parallel_hash enable_partition_pruning
-    enable_partitionwise_aggregate enable_partitionwise_join enable_presorted_aggregate
-    enable_self_join_elimination enable_seqscan enable_sort enable_tidscan
-    random_page_cost seq_page_cost cpu_tuple_cost cpu_index_tuple_cost cpu_operator_cost
-    parallel_setup_cost parallel_tuple_cost effective_cache_size work_mem hash_mem_multiplier
-    jit jit_above_cost jit_inline_above_cost jit_optimize_above_cost
-    join_collapse_limit from_collapse_limit geqo geqo_threshold plan_cache_mode
-    cursor_tuple_fraction constraint_exclusion default_statistics_target
-    max_parallel_workers_per_gather min_parallel_table_scan_size min_parallel_index_scan_size
-    recursive_worktable_factor session_preload_libraries local_preload_libraries
-    """.split()
-)
 
 TXN_CONTROL = frozenset({"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE"})
 
@@ -537,6 +517,112 @@ class QueryShape:
     limit_value: str | None = None
     # Unknown shape is treated as "may group", the conservative reading for cagg_bypass.
     has_group_by: bool = True
+
+
+# --------------------------------------------------------------------------- #
+# Hardcoded range bounds
+# --------------------------------------------------------------------------- #
+
+_RANGE_OPS = (exp.GT, exp.GTE, exp.LT, exp.LTE)
+# SQL-standard typed literals written as a prefix: DATE '2020-01-01'
+_PREFIX_TYPES = frozenset({"DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME", "TIMETZ"})
+# What may stand directly before a literal that is a plain range bound.
+_BEFORE_BOUND = frozenset({">", ">=", "<", "<=", "(", "AND", "OR", "NOT", "BETWEEN", "WHERE", "HAVING"})
+
+
+def _bound_literal(node: exp.Expression | None) -> tuple[exp.Literal, bool] | None:
+    """(literal, negated) if `node` is a constant bound: 5, -5, '2020-01-01', '...'::date."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Cast):
+        node = node.this
+        while isinstance(node, exp.Paren):
+            node = node.this
+    negated = isinstance(node, exp.Neg)
+    if negated:
+        node = node.this
+    if isinstance(node, exp.Literal) and "start" in node.meta:
+        return node, negated
+    return None
+
+
+def parameterize_range_literals(sql: str) -> tuple[str, int]:
+    """Replace literal bounds of range predicates in WHERE / HAVING with new $N parameters.
+
+    Returns (sql for planning, number of bounds replaced).  The statement is otherwise
+    byte-for-byte the original: bounds are replaced by their exact source positions.
+
+    Why: the snapshot carries no histograms, on purpose.  Without one PostgreSQL prices
+    `col >= <constant>` at 0.5, so a closed range `col BETWEEN c1 AND c2` comes out as
+    0.5 + 0.5 - 1 = 0, i.e. one row, however wide the range is.  A parameter in the same
+    place is priced with the planner's defaults for an unknown bound (one third of the
+    table for an open range, 0.5 % for a closed one), which is how the same query is
+    priced when the application passes the bounds as parameters.
+
+    Untouched: equality and IN literals, the select list, LIMIT / OFFSET, JOIN conditions,
+    and anything that is not a plain literal (expressions, function calls, intervals).
+    """
+    text, added = analysis_text(sql)
+    try:
+        tree = sqlglot.parse_one(text, read="postgres")
+        tokens = tokenise(text)
+    except SqlglotError:
+        return sql, 0
+    if isinstance(tree, (exp.Command, exp.Create, exp.Alter, exp.Set, exp.Drop)):
+        return sql, 0
+
+    by_start = {t.start: i for i, t in enumerate(tokens)}
+    highest = 0
+    for i, t in enumerate(tokens[:-1]):
+        if t.token_type == TokenType.PARAMETER and tokens[i + 1].token_type == TokenType.NUMBER:
+            if tokens[i + 1].text.isdigit():
+                highest = max(highest, int(tokens[i + 1].text))
+
+    bounds: list[exp.Expression] = []
+    for node in tree.find_all(exp.Between, *_RANGE_OPS):
+        if node.find_ancestor(exp.Where, exp.Having) is None:
+            continue
+        if isinstance(node, exp.Between):
+            subject, candidates = node.this, [node.args.get("low"), node.args.get("high")]
+        else:
+            left, right = _bound_literal(node.this), _bound_literal(node.expression)
+            if (left is None) == (right is None):
+                continue  # neither side, or both sides, are constants
+            subject, candidates = (node.expression, [node.this]) if left else (node.this, [node.expression])
+        if _bound_literal(subject) is not None:
+            continue
+        bounds += [c for c in candidates if _bound_literal(c) is not None]
+
+    # (start, end exclusive, type suffix) in analysis-text coordinates
+    spans: dict[int, tuple[int, int, str]] = {}
+    for bound in bounds:
+        literal, negated = _bound_literal(bound)
+        i = by_start.get(literal.meta["start"])
+        if i is None:
+            continue
+        tok = tokens[i]
+        start, suffix = tok.start, ""
+        j = i - 1
+        if negated:
+            if j < 0 or tokens[j].token_type != TokenType.DASH or tokens[j].end + 1 != tok.start:
+                continue
+            start = tokens[j].start
+            j -= 1
+        before = tokens[j].text.upper() if j >= 0 else ""
+        if before in _PREFIX_TYPES and not negated and _is_string(tok):
+            start, suffix = tokens[j].start, "::" + tokens[j].text
+        elif before not in _BEFORE_BOUND or (j >= 0 and _is_string(tokens[j])):
+            continue  # a construct this pass does not understand: leave the literal alone
+        spans[start] = (start, tok.end + 1, suffix)
+
+    if not spans:
+        return sql, 0
+    out = sql
+    ordered = sorted(spans.values())
+    numbered = [(s_, e_, f"${highest + n}{suffix}") for n, (s_, e_, suffix) in enumerate(ordered, start=1)]
+    for s_, e_, replacement in reversed(numbered):
+        out = out[: _original_offset(s_, added)] + replacement + out[_original_offset(e_, added) :]
+    return out, len(numbered)
 
 
 def _inside_exists(limit: exp.Expression) -> bool:

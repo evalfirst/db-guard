@@ -35,11 +35,12 @@ The agent sees that an index on `org_slug` exists and that `lower()` kept the pl
 
 It is not an optimizer, an index recommender or an ORM analyzer, and it is not something you point at an existing codebase to make it fast. It evaluates **new** work.
 
-Status: v0.1 · MIT licence · maintained by Kirill Semenov · part of [evalfirst](https://evalfirst.ai)
+Status: v0.2 · MIT licence · maintained by Kirill Semenov · part of [evalfirst](https://evalfirst.ai)
 
 ## Contents
 
 - [Why a real planner matters](#why-a-real-planner-matters)
+- [Benchmark](#benchmark)
 - [Quick start](#quick-start)
 - [What the skill makes the agent do](#what-the-skill-makes-the-agent-do)
 - [Adopting it in your project](#adopting-it-in-your-project)
@@ -48,7 +49,7 @@ Status: v0.1 · MIT licence · maintained by Kirill Semenov · part of [evalfirs
 - [Configuration](#configuration-db-guardyaml)
 - [How it works](#how-it-works)
 - [When the gate is blocked](#when-the-gate-is-blocked)
-- [Limits of v0.1](#limits-of-v01)
+- [Limits](#limits)
 - [Development](#development)
 
 ## Why a real planner matters
@@ -67,6 +68,19 @@ SELECT * FROM events WHERE payload::text ILIKE '%err%'
 The model's figure is 0.5 % of the 2.1M-row table, a flat guess for "some filter". PostgreSQL does not price it that way: its selectivity for a pattern depends on the pattern itself, and a three-character `%err%` is priced at 4 % of the table. The hand estimate was off by a factor of eight on rows and bytes and put the query under both ceilings; the planner put it over both, on top of the sequential scan, the cost ceiling and the unbounded read that the hand estimate did not consider at all.
 
 Nothing in `stats.sql` contains that rule. It lives in the planner, along with index choice, join order and parallelism. That is why `db-guard` runs the planner, why a `blocked` gate has no manual substitute, and why `SKILL.md` forbids the agent from opening the snapshot files to estimate anything itself.
+
+## Benchmark
+
+A differential benchmark against the PostgresPro Airlines demo database (`demo-20250901-3m`, 1.37 GB): each statement was planned on the live database and by `db-guard` from a snapshot of it, and the two plans were compared.
+
+| | Result |
+|---|---|
+| Snapshot | 28 KB, taken in 1.9 s |
+| Verdicts matching the live database | 19 of 20 |
+| Queries with `$1` parameters | 10 of 10 within 0.1 % on cost, rows and plan shape |
+| Index created by a migration (synthesised statistics) | pages within -0.6 %; B-tree height and cost exact |
+
+**Where it stops being exact.** A query that hardcodes a literal on a skewed column (`WHERE status = 'Cancelled'`) is priced on the live database from that value's real frequency. The snapshot does not carry value frequencies or histograms, by design, so `db-guard` prices the literal as an average value. That is the boundary this tool accepts in exchange for exporting no data; queries that pass their values as parameters are not affected, because the live planner does not see those values either.
 
 ## Quick start
 
@@ -214,6 +228,7 @@ The report on stdout:
   "snapshot_age_hours": 14.0,
   "max_iterations": 4,
   "planner_settings": {"random_page_cost": "1.1"},
+  "session_settings": {"search_path": "bookings, public"},
   "migrations": [
     {"migration_index": 0, "ddl_statement": "CREATE INDEX CONCURRENTLY ...", "verdict": "pass", "checks": [...]}
   ],
@@ -253,7 +268,7 @@ Read from `EXPLAIN (FORMAT JSON, GENERIC_PLAN, VERBOSE)`. The three ceilings are
 
 **Planner overrides.** Caught forms: `SET`, `ALTER ROLE / DATABASE / FUNCTION ... SET`, `CREATE FUNCTION ... SET`, `set_config('<setting>', ...)` anywhere in a statement or with a non-literal name, and any of these inside a `DO` block or function body. The statement kind comes from the parse tree, so `UPDATE t SET work_mem = $1` on a column of that name is unaffected, and `set_config('app.org_id', $1, true)` for row-level security is allowed.
 
-**Range estimates.** `GENERIC_PLAN` does not know parameter values, so PostgreSQL applies fixed selectivities: an open-ended range (`created_at >= $1`) is one third of the table, a closed range (`>= $1 AND < $2`) is 0.5 %. On a large table, "recent rows" queries pass only with `ORDER BY ... LIMIT` on an indexed column or with a closed range. `SKILL.md` tells agents this up front.
+**Range estimates.** `GENERIC_PLAN` does not know parameter values, so PostgreSQL applies fixed selectivities: an open-ended range (`created_at >= $1`) is one third of the table, a closed range (`>= $1 AND < $2`) is 0.5 %. On a large table, "recent rows" queries pass only with `ORDER BY ... LIMIT` on an indexed column or with a closed range. `SKILL.md` tells agents this up front. A hardcoded bound is priced by the same rules as a parameter; see [the zero-data model](#the-zero-data-model).
 
 ### Migrations
 
@@ -287,6 +302,7 @@ Committed and human-owned. It holds policy only; table sizes always come from th
 | `ceilings.max_sort_hash_bytes` | Rows × width of any `Sort` / `Hash` node (default 64 MB) |
 | `protected_objects` | `tables`, `continuous_aggregates`, `views`, `materialized_views`, `indexes` and `policies` that migrations may not drop, rename or alter. Names may be schema-qualified |
 | `cagg_mappings` | For each raw relation, the aggregates that queries must use instead of aggregating it |
+| `session_settings` | Settings applied to the evaluation session: `search_path`, and custom `namespace.name` settings that your views or functions read with `current_setting()` (for example `bookings.lang: "en"`). Nothing else is accepted; planner settings are refused. Values must be quoted strings |
 | `agent.max_iterations` | How many `check` runs the agent gets before it must escalate |
 
 ## How it works
@@ -309,7 +325,8 @@ The snapshot contains:
 - schema DDL from `pg_dump --schema-only` (tables, columns, types, constraints, indexes, views, policies);
 - per relation: `relpages`, `reltuples`, `relallvisible`;
 - per column: `null_frac`, `avg_width`, `n_distinct`, `correlation`;
-- the source's planner cost settings (`random_page_cost`, `work_mem`, ...), so costs are priced as in production.
+- the source's planner cost settings (`random_page_cost`, `work_mem`, ...), so costs are priced as in production;
+- the source session's `search_path`, so unqualified names resolve as they do there.
 
 It never contains rows, and never contains the value-bearing statistics `most_common_vals`, `most_common_freqs`, `histogram_bounds`, `most_common_elems`, `most_common_elem_freqs`, `elem_count_histogram` or the range histograms. Those are not selected from `pg_stats` in the first place.
 
@@ -321,7 +338,11 @@ This is enforced three times:
 
 Schema DDL is structural but can itself be informative (enum labels, `CHECK` constraints, column defaults, partition bounds). Review `schema.sql` if that matters to you. Object comments are not exported. Role names are not exported either, with one exception: a role named by a row-level-security policy gets a `NOLOGIN` stub so the policy loads. Other roles on the server, such as people's logins, are never read.
 
-**What this costs in accuracy.** With no value lists or histograms, estimates assume uniform distributions: `WHERE country = $1` is priced as rows divided by distinct countries. That is the information `GENERIC_PLAN` would use for a parameter anyway.
+**What this costs in accuracy, and what it does not.**
+
+- **Parameterized queries lose nothing.** For `WHERE country = $1` PostgreSQL's `GENERIC_PLAN` cannot use value frequencies or histograms on the live database either, because it does not know the value. It uses the column's distinct count and its fixed defaults, all of which the snapshot carries. On these queries the scrubbed snapshot reproduces the live generic plan (see [Benchmark](#benchmark)).
+- **Hardcoded literals on skewed columns lose precision, by design.** `WHERE status = 'Cancelled'` is priced on the live database from that value's real frequency. Frequencies and histograms are exactly the statistics that can leak data, so the snapshot never holds them, and the literal is priced as an average value: rows divided by distinct values.
+- **Hardcoded range bounds are priced as parameters.** Without a histogram PostgreSQL prices `col >= <constant>` at one half, so `col BETWEEN c1 AND c2` would come out as 0.5 + 0.5 - 1 = 0, one row, however wide the range. To prevent that collapse, `db-guard` plans literal bounds of `BETWEEN`, `<`, `<=`, `>` and `>=` in `WHERE` and `HAVING` as if they were parameters, so a hardcoded range gets the same estimate as the same range written with `$1` and `$2`. The report marks such a query with `range_literals_parameterized`.
 
 ### Why a custom PostgreSQL image
 
@@ -367,6 +388,7 @@ A gate that sometimes guesses is not a gate. If anything needed for an exact pla
 | `SNAPSHOT_STALE` | Older than `snapshot.max_age_days` |
 | `SNAPSHOT_POISONED` | Failed the PII gate |
 | `SNAPSHOT_LOAD_FAILED` | PostgreSQL 18 could not load the schema or statistics |
+| `SESSION_SETTING_REJECTED` | PostgreSQL refused a value from `session_settings` or the snapshot's `search_path` |
 | `RELATION_UNANALYZED` | A query or migration touches a table that was never analyzed on the source, so the snapshot has no statistics for it. Run `ANALYZE` there and re-snapshot |
 | `POSTGRES_RUNTIME_UNAVAILABLE` | Docker is not installed or the daemon is not running |
 | `ENGINE_STATE_CHANGED` | The engine's catalog differed after the rollback; the container was discarded |
@@ -378,7 +400,7 @@ A gate that sometimes guesses is not a gate. If anything needed for an exact pla
 
 `snapshot` reports its own problems the same way: `SOURCE_UNREACHABLE`, `SOURCE_VERSION_UNSUPPORTED`, `SOURCE_LOCK_TIMEOUT`, `SOURCE_QUERY_FAILED`, `PG_DUMP_UNAVAILABLE`, `PG_DUMP_FAILED`.
 
-## Limits of v0.1
+## Limits
 
 - Docker is the only runtime; there is no native PostgreSQL 18 mode.
 - PostgreSQL only.
@@ -387,6 +409,10 @@ A gate that sometimes guesses is not a gate. If anything needed for an exact pla
 - `cagg_bypass` has no raw-lookback allowance: any aggregate over a mapped raw relation fails.
 - Inside a `DO` block or function body the planner-setting check is textual, so a body containing `UPDATE t SET work_mem = ...` on a column of that name is flagged.
 - Statement shape (`LIMIT`, `ORDER BY`, `GROUP BY`) is read with `sqlglot`. A statement PostgreSQL accepts but `sqlglot` cannot parse is `blocked` only if its plan contains a `Limit`.
+- A query whose literal range bound is what matches a partial index (`WHERE id > 2000000` against an index with that predicate) is planned as written, so the index is used; its range is then priced with the no-histogram rule above. The report flags it with `range_literals_kept_for_partial_index`.
+- `$user` in a captured `search_path` resolves to the engine's evaluation role, not to your application's user. If your tables live in a schema named after a user, declare `search_path` in `session_settings`.
+- `search_path` is captured from the snapshot session. If the snapshot role has its own `search_path`, that is what is captured; override it in `session_settings` if your application's differs.
+- Custom settings stored on the database or on roles are never exported, because they can hold secrets. Declare the ones your schema needs in `session_settings`.
 - Extension-member objects in the engine stay owned by `postgres`; a migration that alters one is rejected for lack of privilege and reported as `INVALID_SQL`.
 
 ## Development

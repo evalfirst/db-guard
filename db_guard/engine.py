@@ -348,6 +348,15 @@ def acquire(snap: Snapshot, project: str) -> Engine:
     return engine
 
 
+def apply_session_settings(conn: psycopg.Connection, settings: dict[str, str]) -> dict[str, str]:
+    """Set each setting for the current transaction only; return what is now in force."""
+    applied = {}
+    for name, value in settings.items():
+        conn.execute("SELECT set_config(%s, %s, true)", (name, value))
+        applied[name] = conn.execute("SELECT current_setting(%s)", (name,)).fetchone()[0]
+    return applied
+
+
 def execute_single(conn: psycopg.Connection, sql: str) -> psycopg.Cursor:
     """Run exactly one statement.
 
@@ -424,6 +433,23 @@ def fingerprints(conn: psycopg.Connection, oids: list[int]) -> dict[int, tuple]:
 
 
 def load_state(conn: psycopg.Connection) -> State:
+    """Read the catalog facts the checks compare.
+
+    pg_get_viewdef(), pg_get_constraintdef() and friends qualify names depending on
+    search_path, so the same object would read differently under different paths.  The
+    catalog is therefore always read with an empty search_path, which makes every name
+    fully qualified, and the caller's path is put back afterwards.
+    """
+    previous = conn.execute("SELECT current_setting('search_path')").fetchone()[0]
+    conn.execute("SELECT set_config('search_path', '', true)")
+    try:
+        return _read_state(conn)
+    finally:
+        if conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS:
+            conn.execute("SELECT set_config('search_path', %s, true)", (previous,))
+
+
+def _read_state(conn: psycopg.Connection) -> State:
     st = State()
     for oid, schema, name, kind, node, tuples, pages in conn.execute(_Q_RELS):
         st.rels[oid] = Rel(oid, schema, name, kind, node, max(tuples, 0.0), pages)

@@ -32,5 +32,13 @@ cagg_mappings:
         bucket_column: bucket
         granularity: 1 hour
 
+# Optional. Settings applied to the evaluation session. Only search_path and custom
+# "namespace.name" settings that your views or functions read with current_setting()
+# are accepted; planner settings are refused. The source's search_path is captured by
+# `db-guard snapshot` automatically, so list it here only to override it.
+# session_settings:
+#   search_path: "bookings, public"
+#   bookings.lang: "en"
+
 agent:
   max_iterations: 4
