@@ -393,3 +393,47 @@ def test_every_statement_that_touches_it_is_named_once(exported):
     assert "migration #2, query 'reads_it' touch public.never_analyzed" in item["detail"]
     # other problems in the same payload are still reported alongside
     assert [m["code"] for m in report["missing"]] == ["RELATION_UNANALYZED", "INVALID_SQL"]
+
+
+# ---- the Docker pg_dump fallback, whatever pg_dump the machine has ---------------------
+
+
+def test_docker_pg_dump_fallback_reaches_a_loopback_source(source, tmp_path, monkeypatch):
+    """Force the path taken when the local pg_dump is missing or older than the server.
+
+    The source container publishes its port on 127.0.0.1 only, so this fails on Linux
+    unless the pg_dump container shares the host's network namespace.
+    """
+    import sys
+
+    commands = []
+    real_command = snapshot.docker_pg_dump_command
+
+    def recording_command(*args, **kwargs):
+        cmd, env = real_command(*args, **kwargs)
+        commands.append((cmd, env))
+        return cmd, env
+
+    monkeypatch.setattr(snapshot, "_local_pg_dump", lambda: None)
+    monkeypatch.setattr(snapshot, "docker_pg_dump_command", recording_command)
+
+    out = tmp_path / "snapshot"
+    manifest = snapshot.export(source, out)
+
+    assert len(commands) == 1, "pg_dump must have run from the engine image"
+    cmd, env = commands[0]
+    assert cmd[1:3] == ["run", "--rm"] and "pg_dump" in cmd and "--schema-only" in cmd
+    if sys.platform.startswith("linux"):
+        assert cmd[3:5] == ["--network", "host"]
+        assert env["PGHOST"] == "127.0.0.1"
+    else:
+        assert cmd[3:5] == ["--add-host", "host.docker.internal:host-gateway"]
+        assert env["PGHOST"] == "host.docker.internal"
+    assert PASSWORD not in " ".join(cmd)
+
+    # and the dump it produced is a complete, loadable snapshot
+    assert manifest["pii_scrub"]["verified"] is True
+    schema = (out / "schema.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE public.customers" in schema and "CREATE POLICY customers_read" in schema
+    snap = load_snapshot(out, max_age_days=1)
+    assert {r.name: r.reltuples for r in snap.stats.relations}["customers"] == 200_000
